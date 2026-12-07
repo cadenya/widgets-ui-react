@@ -127,6 +127,248 @@ describe("useConversation(null)", () => {
   });
 });
 
+describe("useConversation elicitations", () => {
+  const at = "2026-08-14T00:00:00Z";
+  const pending = {
+    id: "el1",
+    toolCallId: "tc1",
+    turnSequence: 1,
+    requestKey: "0001",
+    message: "Who is it for?",
+    state: "WIDGET_ELICITATION_STATE_PENDING" as const,
+    createdAt: at,
+  };
+  const requested = {
+    id: "objevt_1",
+    conversationId: "c1",
+    createdAt: at,
+    type: "toolElicitationRequested",
+    toolElicitationRequested: { toolCallId: "tc1", elicitation: pending },
+  } as WidgetEvent;
+
+  function elicitationClient(overrides: Record<string, unknown>) {
+    const { client } = fakeClient({ c1: [requested] });
+    Object.assign(client.conversations, {
+      listElicitations: vi.fn(async () => ({ items: [pending], nextCursor: undefined })),
+      ...overrides,
+    });
+    return client;
+  }
+
+  const elicitationState = (timeline: ReturnType<typeof useConversation>["timeline"]) => {
+    const item = timeline[0];
+    return item?.kind === "elicitation" ? item.state : null;
+  };
+
+  it("folds a replayed request into the timeline and reads where it stands now", async () => {
+    const listElicitations = vi.fn(async () => ({
+      items: [{ ...pending, state: "WIDGET_ELICITATION_STATE_EXPIRED" }],
+      nextCursor: undefined,
+    }));
+    const client = elicitationClient({ listElicitations });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(elicitationState(result.current.timeline)).toBe("WIDGET_ELICITATION_STATE_EXPIRED"));
+    expect(listElicitations).toHaveBeenCalledWith("c1", { limit: 100, cursor: undefined }, expect.anything());
+  });
+
+  it("keeps the request usable when its state cannot be read", async () => {
+    const client = elicitationClient({ listElicitations: vi.fn(async () => Promise.reject(new Error("unavailable"))) });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(elicitationState(result.current.timeline)).toBe("WIDGET_ELICITATION_STATE_PENDING");
+    expect(result.current.error).toBeNull();
+  });
+
+  it("accepts with the content and shows the answer from the call's result", async () => {
+    const respondToElicitation = vi.fn(async (_id: string, params: { action: string; content?: Record<string, unknown> }) => ({
+      ...pending,
+      state: "WIDGET_ELICITATION_STATE_RESPONDED",
+      response: { action: params.action, content: params.content },
+    }));
+    const client = elicitationClient({ respondToElicitation });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.timeline).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.acceptElicitation("el1", { name: "Ada" });
+    });
+    expect(respondToElicitation).toHaveBeenCalledWith("c1", {
+      elicitationId: "el1",
+      action: "WIDGET_ELICITATION_ACTION_ACCEPT",
+      content: { name: "Ada" },
+    });
+    expect(result.current.timeline[0]).toMatchObject({
+      state: "WIDGET_ELICITATION_STATE_RESPONDED",
+      response: { action: "WIDGET_ELICITATION_ACTION_ACCEPT", content: { name: "Ada" } },
+    });
+  });
+
+  it("declines without content", async () => {
+    const respondToElicitation = vi.fn(async () => ({
+      ...pending,
+      state: "WIDGET_ELICITATION_STATE_RESPONDED",
+      response: { action: "WIDGET_ELICITATION_ACTION_DECLINE" },
+    }));
+    const client = elicitationClient({ respondToElicitation });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.timeline).toHaveLength(1));
+    await act(async () => {
+      await result.current.declineElicitation("el1");
+    });
+    expect(respondToElicitation).toHaveBeenCalledWith("c1", { elicitationId: "el1", action: "WIDGET_ELICITATION_ACTION_DECLINE" });
+    expect(result.current.timeline[0]).toMatchObject({ response: { action: "WIDGET_ELICITATION_ACTION_DECLINE" } });
+  });
+
+  it("rejects with the API error so the form can show it, and leaves the request open", async () => {
+    const rejection = Object.assign(new Error("invalid content"), {
+      status: 400,
+      details: [{ fieldViolations: [{ field: "content.name", description: "is required" }] }],
+    });
+    const client = elicitationClient({ respondToElicitation: vi.fn(async () => Promise.reject(rejection)) });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.timeline).toHaveLength(1));
+    await act(async () => {
+      await expect(result.current.acceptElicitation("el1", {})).rejects.toBe(rejection);
+    });
+    expect(elicitationState(result.current.timeline)).toBe("WIDGET_ELICITATION_STATE_PENDING");
+  });
+
+  it("re-reads a request whose tool call ends in the same chunk it was requested in", async () => {
+    const { client } = fakeClient({ c1: [] });
+    const retrieveElicitation = vi.fn(async () => ({ ...pending, state: "WIDGET_ELICITATION_STATE_CANCELLED" }));
+    const ended = {
+      id: "objevt_2",
+      conversationId: "c1",
+      createdAt: at,
+      type: "toolError",
+      toolError: { toolCallId: "tc1", tool: { id: "tool_1", name: "BookTable" } },
+    } as WidgetEvent;
+    Object.assign(client.conversations, {
+      retrieveElicitation,
+      // Both events are delivered back to back, with no render in between.
+      streamEvents: vi.fn(async (_id: string, _params: unknown, { signal }: { signal: AbortSignal }) => ({
+        lastEventId: undefined,
+        async *[Symbol.asyncIterator]() {
+          yield requested;
+          yield ended;
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      })),
+    });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() =>
+      expect(result.current.timeline.find((item) => item.kind === "elicitation")).toMatchObject({
+        state: "WIDGET_ELICITATION_STATE_CANCELLED",
+      }),
+    );
+    expect(retrieveElicitation).toHaveBeenCalledWith("c1", { elicitationId: "el1" }, expect.anything());
+  });
+
+  it("does not read again when a tool call ends with every request answered", async () => {
+    const answered = {
+      id: "objevt_2",
+      conversationId: "c1",
+      createdAt: at,
+      type: "toolElicitationResponded",
+      toolElicitationResponded: { toolCallId: "tc1", elicitationId: "el1", action: "WIDGET_ELICITATION_ACTION_DECLINE" },
+    } as WidgetEvent;
+    const { client } = fakeClient({ c1: [requested, answered] });
+    const listElicitations = vi.fn();
+    Object.assign(client.conversations, { listElicitations });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(elicitationState(result.current.timeline)).toBe("WIDGET_ELICITATION_STATE_RESPONDED"));
+    expect(listElicitations).not.toHaveBeenCalled();
+  });
+
+  describe("expiry", () => {
+    const NOW = Date.parse("2026-08-14T00:00:00Z");
+    const expiring = { ...pending, expiresAt: new Date(NOW + 60_000).toISOString() };
+    const requestedExpiring = {
+      ...requested,
+      toolElicitationRequested: { toolCallId: "tc1", elicitation: expiring },
+    } as WidgetEvent;
+
+    async function renderExpiring(retrieveElicitation: ReturnType<typeof vi.fn>) {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      const { client } = fakeClient({ c1: [requestedExpiring] });
+      const listElicitations = vi.fn(async () => ({ items: [expiring], nextCursor: undefined }));
+      Object.assign(client.conversations, { listElicitations, retrieveElicitation });
+      const hook = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+      await advance(0);
+      expect(elicitationState(hook.result.current.timeline)).toBe("WIDGET_ELICITATION_STATE_PENDING");
+      return { ...hook, listElicitations };
+    }
+
+    const advance = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+
+    it("reads the request when it expires, and closes it", async () => {
+      const retrieveElicitation = vi.fn(async () => ({ ...expiring, state: "WIDGET_ELICITATION_STATE_EXPIRED" }));
+      try {
+        const { result, listElicitations } = await renderExpiring(retrieveElicitation);
+        await advance(59_000);
+        expect(retrieveElicitation).not.toHaveBeenCalled();
+
+        await advance(2_000);
+        expect(retrieveElicitation).toHaveBeenCalledTimes(1);
+        expect(retrieveElicitation).toHaveBeenCalledWith("c1", { elicitationId: "el1" }, expect.anything());
+        expect(elicitationState(result.current.timeline)).toBe("WIDGET_ELICITATION_STATE_EXPIRED");
+
+        // Closed: nothing is read again.
+        await advance(30 * 60_000);
+        expect(retrieveElicitation).toHaveBeenCalledTimes(1);
+        expect(listElicitations).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("rechecks with a doubling delay, up to a cap, while the server still reports the request open", async () => {
+      const retrieveElicitation = vi.fn(async () => expiring);
+      try {
+        const { result, listElicitations } = await renderExpiring(retrieveElicitation);
+        await advance(60_500);
+        expect(retrieveElicitation).toHaveBeenCalledTimes(1);
+
+        const expectAfter = async (ms: number, calls: number) => {
+          await advance(ms - 1);
+          expect(retrieveElicitation).toHaveBeenCalledTimes(calls - 1);
+          await advance(1);
+          expect(retrieveElicitation).toHaveBeenCalledTimes(calls);
+        };
+        await expectAfter(5_000, 2);
+        await expectAfter(10_000, 3);
+        await expectAfter(20_000, 4);
+        await expectAfter(40_000, 5);
+        await expectAfter(80_000, 6);
+        await expectAfter(160_000, 7);
+        // Capped at five minutes from here on.
+        await expectAfter(300_000, 8);
+        await expectAfter(300_000, 9);
+
+        expect(elicitationState(result.current.timeline)).toBe("WIDGET_ELICITATION_STATE_PENDING");
+        expect(listElicitations).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("does nothing while idle", async () => {
+    const respondToElicitation = vi.fn();
+    const client = elicitationClient({ respondToElicitation });
+    const { result } = renderHook(() => useConversation(null), { wrapper: wrapperFor(client) });
+    await act(async () => {
+      await result.current.acceptElicitation("el1", {});
+      await result.current.declineElicitation("el1");
+    });
+    expect(respondToElicitation).not.toHaveBeenCalled();
+  });
+});
+
 describe("useConversation streamed replies", () => {
   function deltaClient() {
     let endFirstStream!: () => void;
@@ -337,5 +579,145 @@ describe("useConversation queued messages", () => {
     await waitFor(() => expect(result.current.queuedMessages).toHaveLength(1));
     rerender(null);
     expect(result.current.queuedMessages).toEqual([]);
+  });
+});
+
+describe("useConversation with sub-agents", () => {
+  const at = "2026-08-14T00:00:00Z";
+  const RESEARCHER = { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c1" };
+  const pending = {
+    id: "el1", toolCallId: "tc2", turnSequence: 1, requestKey: "0001", message: "Which account?",
+    state: "WIDGET_ELICITATION_STATE_PENDING" as const, createdAt: at,
+  };
+  const history = [
+    { id: "objevt_1", sequence: 1, conversationId: "c1", createdAt: at, type: "userMessage", userMessage: { content: "go" } },
+    { id: "objevt_2", sequence: 2, conversationId: "c1", createdAt: at, type: "subAgentStarted", subAgentStarted: { conversationId: "sub1", agentName: "Researcher" } },
+    { id: "objevt_3", conversationId: "c1", createdAt: at, type: "toolApprovalRequested", origin: RESEARCHER, toolApprovalRequested: { toolCallId: "tc1" } },
+    { id: "objevt_4", conversationId: "c1", createdAt: at, type: "toolElicitationRequested", origin: RESEARCHER, toolElicitationRequested: { toolCallId: "tc2", elicitation: pending } },
+    { id: "objevt_5", conversationId: "c1", createdAt: at, type: "toolApprovalRequested", toolApprovalRequested: { toolCallId: "tc3" } },
+  ] as WidgetEvent[];
+
+  function subAgentClient(extra: WidgetEvent[] = []) {
+    const { client } = fakeClient({ c1: [...history, ...extra] });
+    const calls = {
+      approveToolCall: vi.fn(async () => {}),
+      denyToolCall: vi.fn(async () => {}),
+      setToolCallContent: vi.fn(async () => {}),
+      listElicitations: vi.fn(async () => ({ items: [], nextCursor: undefined })),
+      retrieveElicitation: vi.fn(async () => pending),
+      respondToElicitation: vi.fn(async () => ({ ...pending, state: "WIDGET_ELICITATION_STATE_RESPONDED", response: { action: "WIDGET_ELICITATION_ACTION_ACCEPT" } })),
+    };
+    Object.assign(client.conversations, calls);
+    return { client, calls };
+  }
+
+  it("lists the sub-agents and puts their origin on their items", async () => {
+    const { client } = subAgentClient();
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.subAgents).toMatchObject([{ conversationId: "sub1", agentName: "Researcher", state: "working" }]);
+    expect(result.current.timeline.map((item) => ("origin" in item ? item.origin?.conversationId : undefined))).toEqual([
+      undefined, "sub1", "sub1", undefined,
+    ]);
+  });
+
+  it("answers a sub-agent's tool call on the sub-agent's conversation, and its own on this one", async () => {
+    const { client, calls } = subAgentClient();
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    await act(async () => {
+      await result.current.approveToolCall("tc1");
+      await result.current.denyToolCall("tc1");
+      await result.current.setToolCallContent("tc1", "content");
+      await result.current.approveToolCall("tc3");
+    });
+    expect(calls.approveToolCall).toHaveBeenNthCalledWith(1, "sub1", { toolCallId: "tc1" });
+    expect(calls.denyToolCall).toHaveBeenCalledWith("sub1", { toolCallId: "tc1" });
+    expect(calls.setToolCallContent).toHaveBeenCalledWith("sub1", { toolCallId: "tc1", content: "content" });
+    expect(calls.approveToolCall).toHaveBeenNthCalledWith(2, "c1", { toolCallId: "tc3" });
+  });
+
+  it("answers and reads a sub-agent's request for input on the sub-agent's conversation", async () => {
+    const { client, calls } = subAgentClient();
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    // The list only covers this conversation's own requests, and it has none.
+    await waitFor(() => expect(calls.retrieveElicitation).toHaveBeenCalledWith("sub1", { elicitationId: "el1" }, expect.anything()));
+    expect(calls.listElicitations).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await result.current.acceptElicitation("el1", { account: "main" });
+    });
+    expect(calls.respondToElicitation).toHaveBeenCalledWith("sub1", {
+      elicitationId: "el1",
+      action: "WIDGET_ELICITATION_ACTION_ACCEPT",
+      content: { account: "main" },
+    });
+  });
+
+  it("reads a sub-agent's open request again when that sub-agent stops, and no one else's", async () => {
+    const { client, calls } = subAgentClient();
+    let push: (event: WidgetEvent) => void = () => {};
+    const live = new Promise<void>((resolve) => {
+      client.conversations.streamEvents = (async () => ({
+        async *[Symbol.asyncIterator]() {
+          const queue: WidgetEvent[] = [];
+          let wake = () => {};
+          push = (event) => { queue.push(event); wake(); };
+          resolve();
+          for (;;) {
+            while (queue.length > 0) yield queue.shift()!;
+            await new Promise<void>((next) => { wake = next; });
+          }
+        },
+      })) as never;
+    });
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await live;
+    await waitFor(() => expect(calls.retrieveElicitation).toHaveBeenCalledTimes(1));
+
+    const update = (id: string, conversationId: string) => ({
+      id, conversationId: "c1", createdAt: at, type: "subAgentUpdated",
+      subAgentUpdated: { conversationId, agentName: "x", status: "WIDGET_SUB_AGENT_STATUS_FAILED" },
+    }) as WidgetEvent;
+    act(() => push(update("objevt_8", "another-sub-agent")));
+    act(() => push(update("objevt_9", "sub1")));
+
+    await waitFor(() => expect(calls.retrieveElicitation).toHaveBeenCalledTimes(2));
+    expect(calls.retrieveElicitation).toHaveBeenLastCalledWith("sub1", { elicitationId: "el1" }, expect.anything());
+  });
+
+  it("keeps answering on the sub-agent's conversation while a retry reads history again", async () => {
+    const { client, calls } = subAgentClient();
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    // The second read of history never returns: the timeline stays on screen
+    // from the first one, and its items must stay answerable.
+    vi.mocked(client.conversations.listEvents).mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => {
+      result.current.retry();
+    });
+    expect(result.current.timeline).toHaveLength(4);
+    await act(async () => {
+      await result.current.approveToolCall("tc1");
+    });
+    expect(calls.approveToolCall).toHaveBeenCalledWith("sub1", { toolCallId: "tc1" });
+  });
+
+  it("does not close the conversation when a sub-agent finishes", async () => {
+    const { client } = subAgentClient([
+      { id: "objevt_6", sequence: 3, conversationId: "c1", createdAt: at, type: "stateChanged", stateChanged: { toState: "WIDGET_OBJECTIVE_STATE_RUNNING" } },
+      { id: "objevt_7", conversationId: "c1", createdAt: at, type: "stateChanged", origin: RESEARCHER, stateChanged: { toState: "WIDGET_OBJECTIVE_STATE_FINALIZED" } },
+    ] as WidgetEvent[]);
+    const { result } = renderHook(() => useConversation("c1"), { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.conversationState).toBe("STATE_RESPONDING");
+    expect(result.current.responding).toBe(true);
   });
 });

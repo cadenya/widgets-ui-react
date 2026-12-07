@@ -40,6 +40,8 @@ function isLaterState(state: Lifecycle, event: WidgetEvent): boolean {
 
 /** Activity observations never infer a lifecycle transition, including child pulses. */
 export function applyLifecycle(state: Lifecycle, event: WidgetEvent, live: boolean, now = Date.now()): Lifecycle {
+  // A sub-agent's state change is about the sub-agent, not this conversation.
+  if (event.origin?.conversationId) return state;
   if (event.type === "heartbeat") {
     if (!live) return state;
     const at = Date.parse(event.createdAt);

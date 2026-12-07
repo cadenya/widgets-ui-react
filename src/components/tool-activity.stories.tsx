@@ -55,6 +55,51 @@ export const Running: Story = {};
 export const ApprovalRequested: Story = { args: { item: item("approvalRequested", { tool: TOOLS.cancelOrder }) } };
 export const Approved: Story = { args: { item: item("approved", { tool: TOOLS.cancelOrder }) } };
 export const Denied: Story = { args: { item: item("denied", { tool: TOOLS.cancelOrder }) } };
+const RESEARCHER = { conversationId: "obj_01STORYSUBAGENT", agentName: "Researcher", parentConversationId: "obj_01STORYPARENT" };
+/** A sub-agent's tool call names the sub-agent before the tool. */
+export const FromASubAgent: Story = {
+  name: "Run by a sub-agent",
+  args: { item: item("running", { origin: RESEARCHER }) },
+};
+/** The approval of a sub-agent's call is sent to that sub-agent's conversation. */
+export const SubAgentApprovalRequested: Story = {
+  name: "Sub-agent asks for approval",
+  args: { item: item("approvalRequested", { tool: TOOLS.cancelOrder, origin: RESEARCHER }) },
+};
+/** The tool answered by starting long-running work and has not finished it. */
+export const Working: Story = {
+  name: "Working on a long task",
+  args: { item: item("running", { tool: TOOLS.exportReport, task: { state: "working" } }) },
+};
+/** The same wait, with the tool's own description of its progress. */
+export const WorkingWithStatusMessage: Story = {
+  name: "Working on a long task, with status message",
+  args: {
+    item: item("running", {
+      tool: TOOLS.exportReport,
+      task: { state: "working", statusMessage: "Gathering 12 months of orders" },
+    }),
+  },
+};
+/** A long progress message wraps inside the chip. */
+export const WorkingWithLongStatusMessage: Story = {
+  name: "Working on a long task, long status message",
+  args: {
+    item: item("running", {
+      tool: TOOLS.exportReport,
+      task: {
+        state: "working",
+        statusMessage:
+          "Gathering 12 months of orders across every region, reconciling refunds against the ledger, and waiting on the warehouse system to return the last two batches",
+      },
+    }),
+  },
+};
+/** The work ended without completing: the call reads as failed. */
+export const WorkTimedOut: Story = {
+  name: "Long task timed out",
+  args: { item: item("failed", { tool: TOOLS.exportReport, task: { state: "timedOut", statusMessage: "Gathering 12 months of orders" } }) },
+};
 export const Done: Story = { args: { item: item("done") } };
 export const Failed: Story = { args: { item: item("failed") } };
 export const UnknownTool: Story = { args: { item: item("running", { tool: undefined }) } };

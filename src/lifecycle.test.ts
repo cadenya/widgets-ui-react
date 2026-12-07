@@ -22,6 +22,15 @@ describe("objective lifecycle and liveness", () => {
     expect(applyEvent(timeline, pulse())).toBe(timeline);
     expect(applyEvent(timeline, waiting)).toBe(timeline);
   });
+  it("does not read a sub-agent's state change as the conversation's own", () => {
+    const state = applyLifecycle(emptyLifecycle, waiting, true, now);
+    const finalized: WidgetEvent = {
+      id: "objevt_09", conversationId: "obj_root", createdAt: new Date(now).toISOString(), type: "stateChanged",
+      origin: { conversationId: "obj_sub", agentName: "Researcher", parentConversationId: "obj_root" },
+      stateChanged: { fromState: "WIDGET_OBJECTIVE_STATE_RUNNING", toState: "WIDGET_OBJECTIVE_STATE_FINALIZED" },
+    };
+    expect(applyLifecycle(state, finalized, true, now)).toBe(state);
+  });
   it("does not revive activity from history, stale, or invalid timestamps", () => {
     expect(applyLifecycle(emptyLifecycle, pulse(), false, now)).toBe(emptyLifecycle);
     expect(applyLifecycle(emptyLifecycle, pulse(now - HEARTBEAT_FRESHNESS_MS - 1), true, now)).toBe(emptyLifecycle);

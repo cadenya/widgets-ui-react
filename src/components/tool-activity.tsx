@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Badge, Button, Flex, Spinner, Strong, Text } from "@radix-ui/themes";
-import type { ToolItem } from "../timeline.js";
+import { isToolWorking, type ToolItem } from "../timeline.js";
 
 const TOOL_STATUS_LABEL: Record<ToolItem["status"], string> = {
   approvalRequested: "wants to run",
@@ -12,6 +12,9 @@ const TOOL_STATUS_LABEL: Record<ToolItem["status"], string> = {
   done: "finished",
   failed: "failed",
 };
+
+/** A running call that waits on long-running work the tool started. */
+const WORKING_LABEL = "is still working";
 
 type Decision = "approve" | "deny";
 
@@ -34,7 +37,13 @@ export interface ToolActivityProps {
   onDeny?: (toolCallId: string) => void | Promise<void>;
 }
 
-/** One tool call's lifecycle as a status chip, with approve/deny when asked. */
+/**
+ * One tool call's lifecycle as a status chip, with approve/deny when asked.
+ * A call made by a sub-agent names the sub-agent first.
+ * A call waiting on long-running work the tool started reads "is still
+ * working", followed by the tool's own description of its progress when it
+ * gave one.
+ */
 export function ToolActivity({ item, onApprove, onDeny }: ToolActivityProps) {
   const name = item.tool?.name ?? "a tool";
   // Decision state is keyed by the call it belongs to: an instance that is
@@ -73,7 +82,9 @@ export function ToolActivity({ item, onApprove, onDeny }: ToolActivityProps) {
   };
 
   const awaitingDecision = item.status === "approvalRequested";
-  const label = awaitingDecision && pendingDecision ? PENDING_LABEL[pendingDecision] : TOOL_STATUS_LABEL[item.status];
+  const working = isToolWorking(item);
+  const statusLabel = working ? WORKING_LABEL : TOOL_STATUS_LABEL[item.status];
+  const label = awaitingDecision && pendingDecision ? PENDING_LABEL[pendingDecision] : statusLabel;
   const busy = item.status === "running" || (awaitingDecision && pendingDecision !== null);
 
   return (
@@ -82,6 +93,7 @@ export function ToolActivity({ item, onApprove, onDeny }: ToolActivityProps) {
         "cdny-tool",
         `cdny-tool-${item.status}`,
         awaitingDecision && pendingDecision ? "cdny-tool-pending" : "",
+        working ? "cdny-tool-working" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -92,9 +104,19 @@ export function ToolActivity({ item, onApprove, onDeny }: ToolActivityProps) {
     >
       <Flex align="center" gap="2" wrap="wrap">
         {busy && <Spinner size="1" />}
+        {item.origin?.agentName && (
+          <Text className="cdny-tool-origin" size="1" color="gray">
+            {item.origin.agentName}
+          </Text>
+        )}
         <Text size="1" role={awaitingDecision && pendingDecision ? "status" : undefined}>
           <Strong>{name}</Strong> {label}
         </Text>
+        {working && item.task?.statusMessage && (
+          <Text className="cdny-tool-task-message" size="1" color="gray">
+            {item.task.statusMessage}
+          </Text>
+        )}
         {awaitingDecision && (
           <Flex className="cdny-tool-actions" gap="1">
             <Button

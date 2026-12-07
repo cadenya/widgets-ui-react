@@ -4,8 +4,9 @@ import { useEffect, useRef, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Badge, Flex, ScrollArea } from "@radix-ui/themes";
-import type { NoticeItem, TimelineItem, ToolItem } from "../timeline.js";
-import { awaitingReply } from "../timeline.js";
+import type { ElicitationItem, NoticeItem, TimelineItem, ToolItem } from "../timeline.js";
+import { awaitingReply, isToolWorking } from "../timeline.js";
+import { ElicitationForm } from "./elicitation-form.js";
 
 export interface MessageThreadProps {
   timeline: TimelineItem[];
@@ -17,13 +18,26 @@ export interface MessageThreadProps {
   /**
    * Render a tool call inline, at its position in the conversation. Called
    * for every tool item, on every render, with the item's folded state
-   * (status, tool, args, content) — so a completed call from history
+   * (status, task, tool, args, content) — so a completed call from history
    * renders with everything it had, and a live call re-renders as events
    * fold in. Return null to skip an item. Without this, tool items are not
    * shown in the thread at all (the panel's activity bar covers the
    * in-flight run instead).
    */
   renderTool?: (item: ToolItem) => ReactNode;
+  /**
+   * Response handlers for a tool's requests for input. Each request renders
+   * in the thread as a form where it was made, and stays there as its answer.
+   * Without a handler the form's matching button is disabled, since nothing
+   * would be sent.
+   */
+  onAcceptElicitation?: (elicitationId: string, content: Record<string, unknown>) => void | Promise<void>;
+  onDeclineElicitation?: (elicitationId: string) => void | Promise<void>;
+  /**
+   * Render a request for input yourself, in place of the default
+   * ElicitationForm. Return null to skip an item.
+   */
+  renderElicitation?: (item: ElicitationItem) => ReactNode;
 }
 
 /**
@@ -31,7 +45,8 @@ export interface MessageThreadProps {
  * is not shown inline — the in-flight run lives in the panel's activity bar
  * (activeTools) and retires once the agent's next message arrives. Pass
  * `renderTool` to render tool calls in the flow instead, where they persist
- * after the reply and across reloads.
+ * after the reply and across reloads. A tool's requests for input always
+ * render inline, as forms.
  *
  * A message with no visible text renders no bubble: an assistant turn that
  * only calls tools still arrives as an assistantMessage event (its content
@@ -52,7 +67,16 @@ function markScrollEdges(viewport: HTMLElement) {
   root.toggleAttribute("data-overflow-bottom", below > 1);
 }
 
-export function MessageThread({ timeline, loading, responding, isWorkerActive, renderTool }: MessageThreadProps) {
+export function MessageThread({
+  timeline,
+  loading,
+  responding,
+  isWorkerActive,
+  renderTool,
+  onAcceptElicitation,
+  onDeclineElicitation,
+  renderElicitation,
+}: MessageThreadProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   // Whether the reader is at the newest message. Scrolling up to read
   // history releases it; scrolling back to the bottom re-engages it.
@@ -127,7 +151,23 @@ export function MessageThread({ timeline, loading, responding, isWorkerActive, r
               const rendered = renderTool?.(item);
               if (rendered == null || rendered === false) return null;
               return (
-                <div key={item.toolCallId} className={`cdny-thread-tool cdny-thread-tool-${item.status}`}>
+                <div
+                  key={item.toolCallId}
+                  className={`cdny-thread-tool cdny-thread-tool-${item.status}${isToolWorking(item) ? " cdny-thread-tool-working" : ""}`}
+                >
+                  {rendered}
+                </div>
+              );
+            }
+            case "elicitation": {
+              const rendered = renderElicitation ? (
+                renderElicitation(item)
+              ) : (
+                <ElicitationForm item={item} onAccept={onAcceptElicitation} onDecline={onDeclineElicitation} />
+              );
+              if (rendered == null || rendered === false) return null;
+              return (
+                <div key={item.id} className="cdny-thread-elicitation">
                   {rendered}
                 </div>
               );
@@ -150,7 +190,8 @@ export function MessageThread({ timeline, loading, responding, isWorkerActive, r
 
 /** The growing reply already shows the agent is responding. */
 function streamingText(timeline: TimelineItem[]): boolean {
-  const last = timeline.at(-1);
+  // A sub-agent's tool call can land after the bubble while it still grows.
+  const last = timeline.findLast((item) => !(item.kind === "tool" && item.origin));
   return last?.kind === "message" && last.streaming === true && last.content.trim() !== "";
 }
 

@@ -6,12 +6,13 @@ import { ExclamationTriangleIcon, UpdateIcon } from "@radix-ui/react-icons";
 import { useConversation, useConversations, useWidgetConfig } from "../hooks.js";
 import { usePageToolsStore } from "../page-tools.js";
 import { usePageToolExecution } from "../use-page-tool-execution.js";
-import { activeTools, type ToolItem } from "../timeline.js";
+import { activeSubAgents, activeToolsWithSubAgents, type SubAgent, type ToolItem } from "../timeline.js";
 import { resolveToolComponent, type ToolComponentRegistry } from "../tool-registry.js";
 import { Composer, type ComposerVariant } from "./composer.js";
 import { ConversationList } from "./conversation-list.js";
 import { MessageThread } from "./message-thread.js";
 import { QueuedMessages } from "./queued-messages.js";
+import { SubAgentActivity } from "./sub-agent-activity.js";
 import { ToolActivity } from "./tool-activity.js";
 
 const noSubscription = () => () => {};
@@ -76,6 +77,20 @@ export interface BubbleColors {
   assistantText?: string;
 }
 
+/**
+ * The accessible name of each sub-agent's group. Two sub-agents of the same
+ * agent would otherwise read the same, so repeats are numbered.
+ */
+function subAgentGroupNames(subAgents: SubAgent[]): string[] {
+  const seen = new Map<string, number>();
+  return subAgents.map((subAgent) => {
+    const name = subAgent.agentName || "Sub-agent";
+    const count = (seen.get(name) ?? 0) + 1;
+    seen.set(name, count);
+    return count === 1 ? name : `${name} ${count}`;
+  });
+}
+
 function bubbleColorStyle(colors: BubbleColors | undefined): Record<string, string> {
   if (!colors) return {};
   const style: Record<string, string> = {};
@@ -109,6 +124,7 @@ export function ConversationsPanel({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const {
     timeline,
+    subAgents,
     loading: threadLoading,
     error: threadError,
     reconnecting,
@@ -121,6 +137,8 @@ export function ConversationsPanel({
     removeQueuedMessage,
     approveToolCall,
     denyToolCall,
+    acceptElicitation,
+    declineElicitation,
     setToolCallContent,
     retry,
   } = useConversation(selectedId, { includeDeltas: streamReplies });
@@ -149,11 +167,27 @@ export function ConversationsPanel({
     timeline,
     selectedId !== null && !threadLoading && !threadError,
     setToolCallContent,
+    subAgents,
   );
   const error = listError ?? pageToolError;
   const waitsForReply = selectedId !== null && responding === true;
   const respondingPlaceholder = queueWhileResponding ? "Queue a follow-up…" : "Waiting for the reply…";
-  const tools = toolPlacement === "activity" ? activeTools(timeline) : [];
+  // A sub-agent's open call stays in the bar after the agent speaks again:
+  // the agent does not wait for its sub-agents, and the call still needs the
+  // visitor.
+  const tools = toolPlacement === "activity" ? activeToolsWithSubAgents(timeline, subAgents) : [];
+  // The agent's own calls come first; each sub-agent's follow its name.
+  const ownTools = tools.filter((item) => !item.origin);
+  const runningSubAgents = selectedId
+    ? activeSubAgents(subAgents, timeline, { ended: conversationState === "STATE_CLOSED" })
+    : [];
+  const subAgentGroups = runningSubAgents.map((subAgent) => ({
+    subAgent,
+    tools: tools.filter((item) => item.origin?.conversationId === subAgent.conversationId),
+  }));
+  const unnamedTools = tools.filter(
+    (item) => item.origin && !runningSubAgents.some((subAgent) => subAgent.conversationId === item.origin?.conversationId),
+  );
 
   // One tool call as its registered component (with the call's folded
   // state and a submit wired to setToolCallContent) or the default chip.
@@ -170,8 +204,10 @@ export function ConversationsPanel({
           <Custom
             toolCall={{ toolCallId: item.toolCallId, tool: item.tool }}
             status={item.status}
+            task={item.task}
             args={item.args}
             result={item.content}
+            origin={item.origin}
             submit={(content) => setToolCallContent(item.toolCallId, content)}
           />
         </Box>
@@ -259,6 +295,8 @@ export function ConversationsPanel({
             responding={responding}
             isWorkerActive={isWorkerActive}
             renderTool={toolPlacement === "inline" ? (item) => renderToolItem(item, "inline") : undefined}
+            onAcceptElicitation={acceptElicitation}
+            onDeclineElicitation={declineElicitation}
           />
         ) : (
           <Flex className="cdny-thread cdny-thread-empty" flexGrow="1" align="center" justify="center">
@@ -267,7 +305,7 @@ export function ConversationsPanel({
             </Box>
           </Flex>
         )}
-        {tools.length > 0 && (
+        {(tools.length > 0 || subAgentGroups.length > 0) && (
           <Flex
             className="cdny-activity"
             wrap="wrap"
@@ -278,8 +316,24 @@ export function ConversationsPanel({
             aria-label="Tool activity"
             style={{ borderTop: "1px solid var(--gray-a6)", background: "var(--gray-a2)" }}
           >
-            {tools.map((item) => (
+            {[...ownTools, ...unnamedTools].map((item) => (
               <Fragment key={item.toolCallId}>{renderToolItem(item, "activity")}</Fragment>
+            ))}
+            {subAgentGroups.map(({ subAgent, tools: subAgentTools }, index) => (
+              <Flex
+                key={subAgent.conversationId}
+                className="cdny-activity-sub-agent"
+                role="group"
+                aria-label={subAgentGroupNames(subAgentGroups.map((group) => group.subAgent))[index]}
+                wrap="wrap"
+                gap="2"
+                width="100%"
+              >
+                <SubAgentActivity subAgent={subAgent} />
+                {subAgentTools.map((item) => (
+                  <Fragment key={item.toolCallId}>{renderToolItem(item, "activity")}</Fragment>
+                ))}
+              </Flex>
             ))}
           </Flex>
         )}

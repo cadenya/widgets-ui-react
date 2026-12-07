@@ -11,14 +11,18 @@ import {
   customToolAgent,
   demoAgent,
   echoAgent,
+  elicitationAgent,
   errorAgent,
   pageToolAgent,
   resourceCardAgent,
+  subAgentsAgent,
+  taskAgent,
+  taskElicitationAgent,
   toolAgent,
   TOOLS,
   type ResourceCardArgs,
 } from "../__stories__/mock-client.js";
-import { CARDS_CONVERSATION, FAKER_CONVERSATION } from "../__stories__/fixtures.js";
+import { CARDS_CONVERSATION, ELICITATION_CONVERSATION, FAKER_CONVERSATION } from "../__stories__/fixtures.js";
 
 const meta = {
   title: "Widget/ConversationsPanel",
@@ -251,6 +255,132 @@ export const ToolApprovalFails: Story = {
   play: ToolApproval.play,
 };
 
+/**
+ * The agent hands work to two sub-agents. Each one's activity is grouped
+ * under its name: one asks for an approval and then for input, the other
+ * runs a tool on its own. Approvals and answers go to the sub-agent.
+ */
+export const SubAgents: Story = {
+  name: "Sub-agents at work",
+  render: (args) => (
+    <MockProvider seeded={false} agent={subAgentsAgent}>
+      <ConversationsPanel {...args} />
+      <Hint>
+        Send any message. Approve the refund specialist's tool, then answer its question; the shipping specialist
+        finishes on its own.
+      </Hint>
+    </MockProvider>
+  ),
+  play: async ({ canvasElement }) => {
+    await startConversation(canvasElement, "Refund my order and check the replacement");
+    const canvas = within(canvasElement);
+    const refunds = await canvas.findByRole("group", { name: "Refund specialist" }, { timeout: 5000 });
+    await expect(await within(refunds).findByRole("button", { name: "Approve" }, { timeout: 5000 })).toBeInTheDocument();
+    await expect(await canvas.findByRole("group", { name: "Shipping specialist" })).toBeInTheDocument();
+  },
+};
+
+/** The same conversation with tool calls placed in the thread instead of the activity bar. */
+export const SubAgentsInline: Story = {
+  ...SubAgents,
+  name: "Sub-agents at work, inline tools",
+  args: { toolPlacement: "inline" },
+  play: async ({ canvasElement }) => {
+    await startConversation(canvasElement, "Refund my order and check the replacement");
+    await expect(
+      await within(canvasElement).findByRole("button", { name: "Approve" }, { timeout: 5000 }),
+    ).toBeInTheDocument();
+  },
+};
+
+/** A tool asks two questions in one round; each form gives way to its answer. */
+export const ToolElicitation: Story = {
+  name: "Tool asks for input",
+  render: (args) => (
+    <MockProvider seeded={false} agent={elicitationAgent}>
+      <ConversationsPanel {...args} />
+      <Hint>Send any message. The tool asks two questions at once and continues when both are answered or declined.</Hint>
+    </MockProvider>
+  ),
+};
+
+/** The server rejects the submitted content: each violation shows on its field and the form stays open. */
+export const ToolElicitationValidation: Story = {
+  name: "Tool asks for input, validation error",
+  render: (args) => (
+    <MockProvider
+      seeded={false}
+      agent={elicitationAgent}
+      elicitationViolations={[
+        { field: "content.email", description: "could not be delivered to" },
+        { field: "content.guests", description: "must be at most 4 that evening" },
+      ]}
+    >
+      <ConversationsPanel {...args} />
+      <Hint>Send any message, fill in the forms and submit. Declining still works.</Hint>
+    </MockProvider>
+  ),
+};
+
+/**
+ * A returning visitor: the history holds an answered, a declined, an expired
+ * and a cancelled request, and one that is still waiting for an answer.
+ */
+export const ToolElicitationHistory: Story = {
+  name: "Tool asks for input, returning visitor",
+  render: (args) => (
+    <MockProvider agent={elicitationAgent}>
+      <ConversationsPanel {...args} />
+    </MockProvider>
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: ELICITATION_CONVERSATION.title! }, { timeout: 5000 }),
+    );
+    await expect(await canvas.findByText("This request expired.", {}, { timeout: 5000 })).toBeVisible();
+    await expect(await canvas.findByText("This request is no longer needed.")).toBeVisible();
+    await expect(await canvas.findByText("When should I book it for?")).toBeVisible();
+  },
+};
+
+/** A tool answers by starting long-running work: its call reads as still working, with the tool's status message. */
+export const ToolTask: Story = {
+  name: "Tool working on a long task",
+  render: (args) => (
+    <MockProvider seeded={false} agent={taskAgent}>
+      <ConversationsPanel {...args} />
+      <Hint>
+        The export keeps working for 45 seconds, then its result and the reply arrive. Switch toolPlacement to
+        “inline” to see the same call in the thread.
+      </Hint>
+    </MockProvider>
+  ),
+  play: async ({ canvasElement }) => {
+    await startConversation(canvasElement, "Export last year's orders");
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText(/is still working/, {}, { timeout: 8000 })).toBeVisible();
+    await expect(await canvas.findByText("Gathering 12 months of orders")).toBeVisible();
+  },
+};
+
+/** The long-running work asks for input: the form shows in the thread while the call keeps working. */
+export const ToolTaskElicitation: Story = {
+  name: "Tool working on a long task asks for input",
+  render: (args) => (
+    <MockProvider seeded={false} agent={taskElicitationAgent}>
+      <ConversationsPanel {...args} />
+      <Hint>Submit the form and the export carries on; decline it and the export is cancelled.</Hint>
+    </MockProvider>
+  ),
+  play: async ({ canvasElement }) => {
+    await startConversation(canvasElement, "Export last year's orders");
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("Which format should the report be in?", {}, { timeout: 10000 })).toBeVisible();
+    await expect(await canvas.findByText(/is still working/)).toBeVisible();
+  },
+};
+
 export const AgentError: Story = {
   render: (args) => (
     <MockProvider seeded={false} agent={errorAgent}>
@@ -317,6 +447,30 @@ export const CustomToolComponent: Story = {
       await within(canvasElement).findByText(/Pick a date/, {}, { timeout: 5000 }),
     ).toBeInTheDocument();
   },
+};
+
+export const ToolComponentByName: Story = {
+  render: (args) => (
+    <MockProvider
+      seeded={false}
+      agent={(ctx) => customToolAgent({
+        ...ctx,
+        emit: (event) => ctx.emit(event.type === "toolCalled" ? {
+          ...event,
+          toolCalled: {
+            ...event.toolCalled,
+            tool: { id: `tool_${ctx.conversationId}`, name: "PickDate" },
+          },
+        } : event),
+      })}
+    >
+      <ConversationsPanel {...args} toolComponents={{ "name:PickDate": PickDateTool }} />
+      <Hint>
+        The renderer matches by tool name across sessions, including server tools with no external id.
+      </Hint>
+    </MockProvider>
+  ),
+  play: CustomToolComponent.play,
 };
 
 /** A persistent card for a display tool, rendered from its exposed arguments. */

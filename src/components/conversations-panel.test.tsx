@@ -2,7 +2,7 @@
 import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { WidgetConversation, WidgetEvent } from "@cadenya/widgets";
+import type { WidgetConversation, WidgetElicitation, WidgetEvent } from "@cadenya/widgets";
 import { WidgetClientProvider } from "../context.js";
 import { approvalAgent, createMockClient, TOOLS } from "../__stories__/mock-client.js";
 import type { ToolRenderProps } from "../tool-registry.js";
@@ -368,5 +368,328 @@ describe("ConversationsPanel with components registered in the provider", () => 
     await screen.findByTestId("prop");
     expect(screen.queryByTestId("registered")).toBeNull();
     expect(registered).not.toHaveBeenCalled();
+  });
+});
+
+describe("ConversationsPanel elicitations", () => {
+  const BOOK = { id: "tool_01BOOK", name: "BookTable" };
+  const at = "2026-08-14T00:00:00Z";
+
+  function elicitation(id: string, requestKey: string, overrides: Partial<WidgetElicitation> = {}): WidgetElicitation {
+    return {
+      id,
+      toolCallId: "tc1",
+      turnSequence: 1,
+      requestKey,
+      message: `Question ${requestKey}`,
+      requestedSchema: { type: "object", properties: { answer: { type: "string", title: `Answer ${requestKey}` } }, required: ["answer"] },
+      state: "WIDGET_ELICITATION_STATE_PENDING",
+      createdAt: at,
+      ...overrides,
+    };
+  }
+
+  function history(requests: WidgetElicitation[]): WidgetEvent[] {
+    return [
+      { id: "e1", conversationId: "c1", createdAt: at, type: "userMessage", userMessage: { content: "Book a table" } },
+      { id: "e2", conversationId: "c1", createdAt: at, type: "toolCalled", toolCalled: { toolCallId: "tc1", tool: BOOK } },
+      ...requests.map((request, i) => ({
+        id: `r${i}`,
+        conversationId: "c1",
+        createdAt: at,
+        type: "toolElicitationRequested",
+        toolElicitationRequested: { toolCallId: "tc1", elicitation: request, tool: BOOK },
+      })),
+    ] as WidgetEvent[];
+  }
+
+  async function openPanel(options: Parameters<typeof createMockClient>[0]) {
+    const { client, mock } = createMockClient({ latency: 0, conversations: [conversation("c1")], ...options });
+    render(
+      <WidgetClientProvider client={client}>
+        <ConversationsPanel />
+      </WidgetClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Conversation c1" }));
+    return { client, mock };
+  }
+
+  it("shows a returning visitor the form of a request that is still pending", async () => {
+    const pending = elicitation("el1", "0001");
+    const { client } = await openPanel({ events: { c1: history([pending]) }, elicitations: { c1: [pending] } });
+    const respond = vi.spyOn(client.conversations, "respondToElicitation");
+
+    expect(await screen.findByText("Question 0001")).toBeTruthy();
+    fireEvent.change(await screen.findByLabelText(/Answer 0001/), { target: { value: "Friday" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Submit" })).toBeNull());
+    expect(respond).toHaveBeenCalledWith("c1", {
+      elicitationId: "el1",
+      action: "WIDGET_ELICITATION_ACTION_ACCEPT",
+      content: { answer: "Friday" },
+    });
+    expect(screen.getByText("Friday")).toBeTruthy();
+  });
+
+  it("renders two requests of one turn in request-key order and keeps the second open after the first is answered", async () => {
+    const first = elicitation("el1", "0001");
+    const second = elicitation("el2", "0002");
+    // History lists the round out of key order.
+    await openPanel({ events: { c1: history([second, first]) }, elicitations: { c1: [first, second] } });
+
+    await screen.findByText("Question 0002");
+    const forms = () => [...document.querySelectorAll("[data-elicitation-id]")].map((el) => el.getAttribute("data-elicitation-id"));
+    expect(forms()).toEqual(["el1", "el2"]);
+    expect(screen.getAllByRole("button", { name: "Submit" })).toHaveLength(2);
+
+    fireEvent.change(screen.getByLabelText(/Answer 0001/), { target: { value: "Ada" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Submit" })[0]);
+
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Submit" })).toHaveLength(1));
+    expect(screen.getByText("Ada")).toBeTruthy();
+    expect(screen.queryByLabelText(/Answer 0001/)).toBeNull();
+    expect((screen.getByLabelText(/Answer 0002/) as HTMLInputElement).disabled).toBe(false);
+    expect(forms()).toEqual(["el1", "el2"]);
+  });
+
+  it("declines with no content and says so", async () => {
+    const pending = elicitation("el1", "0001");
+    const { client } = await openPanel({ events: { c1: history([pending]) }, elicitations: { c1: [pending] } });
+    const respond = vi.spyOn(client.conversations, "respondToElicitation");
+    fireEvent.click(await screen.findByRole("button", { name: "Decline" }));
+    await screen.findByText("You declined this request.");
+    expect(respond).toHaveBeenCalledWith("c1", { elicitationId: "el1", action: "WIDGET_ELICITATION_ACTION_DECLINE" });
+  });
+
+  it("renders the form of a request raised while the tool's long-running work is under way", async () => {
+    const pending = elicitation("el1", "0001");
+    const [user, called, ...requests] = history([pending]);
+    const started = {
+      id: "e3",
+      conversationId: "c1",
+      createdAt: at,
+      type: "toolTaskStarted",
+      toolTaskStarted: { toolCallId: "tc1", statusMessage: "Holding a table while you decide", tool: BOOK },
+    } as WidgetEvent;
+    const { client } = await openPanel({
+      events: { c1: [user, called, started, ...requests] },
+      elicitations: { c1: [pending] },
+    });
+    const respond = vi.spyOn(client.conversations, "respondToElicitation");
+
+    expect(await screen.findByText("Question 0001")).toBeTruthy();
+    const activity = screen.getByLabelText("Tool activity");
+    expect(within(activity).getByText(/is still working/)).toBeTruthy();
+    expect(within(activity).getByText("Holding a table while you decide")).toBeTruthy();
+
+    fireEvent.change(await screen.findByLabelText(/Answer 0001/), { target: { value: "Friday" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Submit" })).toBeNull());
+    expect(respond).toHaveBeenCalledWith("c1", {
+      elicitationId: "el1",
+      action: "WIDGET_ELICITATION_ACTION_ACCEPT",
+      content: { answer: "Friday" },
+    });
+    // Answering the request does not end the work: the call keeps waiting on it.
+    expect(within(screen.getByLabelText("Tool activity")).getByText(/is still working/)).toBeTruthy();
+  });
+
+  it("shows server-side field violations on the form and keeps it open", async () => {
+    const pending = elicitation("el1", "0001");
+    await openPanel({
+      events: { c1: history([pending]) },
+      elicitations: { c1: [pending] },
+      elicitationViolations: [{ field: "content.answer", description: "must be a weekday" }],
+    });
+    fireEvent.change(await screen.findByLabelText(/Answer 0001/), { target: { value: "Sunday" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    const error = await screen.findByText("Answer 0001 must be a weekday.");
+    expect(error.closest("[data-field]")!.getAttribute("data-field")).toBe("answer");
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("reads expired and cancelled requests from the API, since history replays them as pending", async () => {
+    const expired = elicitation("el1", "0001");
+    const cancelled = elicitation("el2", "0002");
+    await openPanel({
+      events: { c1: history([expired, cancelled]) },
+      elicitations: {
+        c1: [
+          { ...expired, state: "WIDGET_ELICITATION_STATE_EXPIRED" },
+          { ...cancelled, state: "WIDGET_ELICITATION_STATE_CANCELLED" },
+        ],
+      },
+    });
+    await screen.findByText("This request expired.");
+    await screen.findByText("This request is no longer needed.");
+    for (const button of screen.getAllByRole("button", { name: "Submit" })) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect((screen.getByLabelText(/Answer 0001/) as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("closes an open form when its tool call ends and the request was cancelled", async () => {
+    const pending = elicitation("el1", "0001");
+    const { mock } = await openPanel({ events: { c1: history([pending]) }, elicitations: { c1: [pending] } });
+    const submit = (await screen.findByRole("button", { name: "Submit" })) as HTMLButtonElement;
+    expect(submit.disabled).toBe(false);
+
+    mock.setElicitationState("c1", "el1", "WIDGET_ELICITATION_STATE_CANCELLED");
+    act(() => {
+      mock.emit("c1", { type: "toolError", toolError: { toolCallId: "tc1", tool: BOOK } });
+    });
+    await screen.findByText("This request is no longer needed.");
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("ConversationsPanel sub-agents", () => {
+  const at = (seconds: number) => new Date(Date.UTC(2026, 7, 14, 0, 0, seconds)).toISOString();
+  const LOOKUP = { id: "tool_01LOOKUP", name: "Lookup" };
+  const REFUND = { id: "tool_01REFUND", name: "Refund" };
+  const RESEARCHER = { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c1" };
+  const WRITER = { conversationId: "sub2", agentName: "Writer", parentConversationId: "c1" };
+
+  const base = (id: string, seconds: number) => ({ id, conversationId: "c1", createdAt: at(seconds) });
+  const history = [
+    { ...base("e1", 1), type: "userMessage", userMessage: { content: "Go" } },
+    { ...base("e2", 2), type: "subAgentStarted", subAgentStarted: { conversationId: "sub1", agentName: "Researcher" } },
+    { ...base("e3", 3), type: "subAgentStarted", subAgentStarted: { conversationId: "sub2", agentName: "Writer" } },
+    { ...base("e4", 4), type: "toolApprovalRequested", origin: RESEARCHER, toolApprovalRequested: { toolCallId: "tc1", tool: REFUND } },
+    { ...base("e5", 5), type: "toolCalled", origin: WRITER, toolCalled: { toolCallId: "tc2", tool: LOOKUP } },
+  ] as WidgetEvent[];
+
+  async function openPanel(events: WidgetEvent[]) {
+    const { client, mock } = createMockClient({ latency: 0, conversations: [conversation("c1")], events: { c1: events } });
+    const view = render(
+      <WidgetClientProvider client={client}>
+        <ConversationsPanel />
+      </WidgetClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Conversation c1" }));
+    return { client, mock, ...view };
+  }
+
+  it("groups each sub-agent's activity under its name", async () => {
+    await openPanel(history);
+
+    const researcher = await screen.findByRole("group", { name: "Researcher" });
+    const writer = screen.getByRole("group", { name: "Writer" });
+    expect(within(researcher).getByText(/is working/)).toBeTruthy();
+    expect(within(researcher).getByRole("button", { name: "Approve" })).toBeTruthy();
+    expect(within(researcher).queryByText(/Lookup/)).toBeNull();
+    expect(within(writer).getByText(/Lookup/)).toBeTruthy();
+    expect(within(writer).queryByRole("button", { name: "Approve" })).toBeNull();
+  });
+
+  it("tells two sub-agents of the same agent apart", async () => {
+    await openPanel([
+      ...history,
+      { ...base("e6", 6), type: "subAgentStarted", subAgentStarted: { conversationId: "sub3", agentName: "Researcher" } },
+    ] as WidgetEvent[]);
+
+    expect(await screen.findByRole("group", { name: "Researcher" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Researcher 2" })).toBeTruthy();
+  });
+
+  it("approves a sub-agent's tool call on the sub-agent's conversation", async () => {
+    const { client } = await openPanel(history);
+    const approve = vi.spyOn(client.conversations, "approveToolCall");
+
+    const researcher = await screen.findByRole("group", { name: "Researcher" });
+    fireEvent.click(within(researcher).getByRole("button", { name: "Approve" }));
+
+    await waitFor(() => expect(approve).toHaveBeenCalledWith("sub1", { toolCallId: "tc1" }));
+  });
+
+  it("shows a sub-agent finishing, live, without closing the conversation", async () => {
+    const { mock, container } = await openPanel(history);
+    await screen.findByRole("group", { name: "Writer" });
+
+    act(() => {
+      mock.emit("c1", { type: "toolResult", origin: WRITER, toolResult: { toolCallId: "tc2", tool: LOOKUP } } as never);
+      mock.emit("c1", {
+        type: "stateChanged",
+        origin: WRITER,
+        stateChanged: { toState: "WIDGET_OBJECTIVE_STATE_FINALIZED" },
+      } as never);
+      mock.emit("c1", {
+        type: "subAgentUpdated",
+        subAgentUpdated: { conversationId: "sub2", agentName: "Writer", status: "WIDGET_SUB_AGENT_STATUS_COMPLETED" },
+      } as never);
+    });
+
+    await waitFor(() => expect(container.querySelector(".cdny-sub-agent-completed")?.textContent).toContain("Writer finished"));
+    expect(within(screen.getByRole("group", { name: "Researcher" })).getByText(/is working/)).toBeTruthy();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).disabled).toBe(false);
+  });
+
+  it("drops a finished sub-agent from the activity once the agent has replied", async () => {
+    await openPanel([
+      ...history.slice(0, 3),
+      { ...base("e6", 6), type: "subAgentUpdated", subAgentUpdated: { conversationId: "sub1", agentName: "Researcher", status: "WIDGET_SUB_AGENT_STATUS_COMPLETED" } },
+      { ...base("e7", 7), type: "subAgentUpdated", subAgentUpdated: { conversationId: "sub2", agentName: "Writer", status: "WIDGET_SUB_AGENT_STATUS_FAILED" } },
+      { ...base("e8", 8), type: "assistantMessage", assistantMessage: { content: "All done." } },
+    ] as WidgetEvent[]);
+
+    expect(await screen.findByText("All done.")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Researcher" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Writer" })).toBeNull();
+  });
+
+  it("shows a sub-agent's request for input with the sub-agent's name and answers it there", async () => {
+    const pending: WidgetElicitation = {
+      id: "el1", toolCallId: "tc1", turnSequence: 1, requestKey: "0001", message: "Which account?",
+      requestedSchema: { type: "object", properties: { account: { type: "string", title: "Account" } }, required: ["account"] },
+      state: "WIDGET_ELICITATION_STATE_PENDING", createdAt: at(4),
+    };
+    const { client } = await openPanel([
+      ...history.slice(0, 2),
+      { ...base("e4", 4), type: "toolCalled", origin: RESEARCHER, toolCalled: { toolCallId: "tc1", tool: REFUND } },
+      { ...base("e5", 5), type: "toolElicitationRequested", origin: RESEARCHER, toolElicitationRequested: { toolCallId: "tc1", elicitation: pending, tool: REFUND } },
+    ] as WidgetEvent[]);
+    const retrieve = vi.spyOn(client.conversations, "retrieveElicitation").mockResolvedValue(pending);
+    const respond = vi
+      .spyOn(client.conversations, "respondToElicitation")
+      .mockResolvedValue({ ...pending, state: "WIDGET_ELICITATION_STATE_RESPONDED", response: { action: "WIDGET_ELICITATION_ACTION_ACCEPT", content: { account: "main" } } });
+
+    expect(await screen.findByText("Which account?")).toBeTruthy();
+    expect(document.querySelector(".cdny-elicitation-origin")?.textContent).toContain("Researcher");
+    fireEvent.change(await screen.findByLabelText(/Account/), { target: { value: "main" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith("sub1", {
+        elicitationId: "el1",
+        action: "WIDGET_ELICITATION_ACTION_ACCEPT",
+        content: { account: "main" },
+      }),
+    );
+    expect(retrieve).not.toHaveBeenCalledWith("c1", expect.anything(), expect.anything());
+  });
+
+  it("keeps a sub-agent's approval answerable after the agent has spoken again", async () => {
+    const { client } = await openPanel([
+      ...history.slice(0, 4),
+      { ...base("e9", 9), type: "assistantMessage", assistantMessage: { content: "I've asked the Researcher." } },
+    ] as WidgetEvent[]);
+    const approve = vi.spyOn(client.conversations, "approveToolCall");
+
+    expect(await screen.findByText("I've asked the Researcher.")).toBeTruthy();
+    const researcher = await screen.findByRole("group", { name: "Researcher" });
+    fireEvent.click(within(researcher).getByRole("button", { name: "Approve" }));
+
+    await waitFor(() => expect(approve).toHaveBeenCalledWith("sub1", { toolCallId: "tc1" }));
+  });
+
+  it("stops showing a sub-agent as working once the conversation has closed", async () => {
+    await openPanel([
+      ...history.slice(0, 2),
+      { ...base("objevt_9", 9), sequence: 9, type: "stateChanged", stateChanged: { toState: "WIDGET_OBJECTIVE_STATE_CANCELLED" } },
+    ] as WidgetEvent[]);
+
+    expect(await screen.findByText("Go")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Researcher" })).toBeNull());
   });
 });

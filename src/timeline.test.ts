@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest";
-import type { WidgetEvent } from "@cadenya/widgets";
+import type { WidgetElicitation, WidgetEvent } from "@cadenya/widgets";
 import fixtureJson from "./__fixtures__/faker-conversation.json";
 import {
+  activeSubAgents,
   activeTools,
+  activeToolsWithSubAgents,
+  applyElicitations,
   applyEvent,
   applyEvents,
+  applySubAgents,
   awaitingReply,
+  isElicitationOpen,
+  isSubAgentWorking,
+  isToolWorking,
+  type ElicitationItem,
   type MessageItem,
   type TimelineItem,
   type ToolItem,
@@ -346,6 +354,154 @@ describe("out-of-order and duplicate tool events", () => {
   });
 });
 
+describe("a tool's long-running work", () => {
+  const tool = { id: "tool_1", name: "GenerateReport" };
+  const called = event({ id: "e1", type: "toolCalled", toolCalled: { toolCallId: "tc1", tool } });
+  const started = event({
+    id: "e2",
+    type: "toolTaskStarted",
+    toolTaskStarted: { toolCallId: "tc1", statusMessage: "Crunching the numbers", tool },
+  });
+  const finished = (id: string, state: string) =>
+    event({ id, type: "toolTaskFinished", toolTaskFinished: { toolCallId: "tc1", state, tool } });
+  const result = event({ id: "e4", type: "toolResult", toolResult: { toolCallId: "tc1", tool, content: "report" } });
+  const error = event({ id: "e4", type: "toolError", toolError: { toolCallId: "tc1", tool } });
+  const only = (items: TimelineItem[]) => {
+    expect(items).toHaveLength(1);
+    return items[0] as ToolItem;
+  };
+
+  it("shows the call as working, with the tool's status message", () => {
+    const item = only(applyEvents([], [called, started]));
+    expect(item.kind).toBe("tool");
+    expect(item.status).toBe("running");
+    expect(item.task).toEqual({ state: "working", statusMessage: "Crunching the numbers" });
+    expect(isToolWorking(item)).toBe(true);
+    expect(item.tool).toEqual(tool);
+  });
+
+  it("does not call an ordinary running call working", () => {
+    const item = only(applyEvents([], [called]));
+    expect(item.task).toBeUndefined();
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("leaves the status message unset when the tool gave none", () => {
+    const quiet = event({ id: "e2", type: "toolTaskStarted", toolTaskStarted: { toolCallId: "tc1", statusMessage: "", tool } });
+    const item = only(applyEvents([], [called, quiet]));
+    expect(item.task).toEqual({ state: "working", statusMessage: undefined });
+    expect(isToolWorking(item)).toBe(true);
+  });
+
+  it("makes the item from the start event when the call event has not arrived", () => {
+    const item = only(applyEvents([], [started]));
+    expect(item.toolCallId).toBe("tc1");
+    expect(isToolWorking(item)).toBe(true);
+  });
+
+  it("ends as a result once the work completes and the result follows", () => {
+    const done = applyEvents([], [called, started, finished("e3", "WIDGET_TOOL_TASK_STATE_COMPLETED")]);
+    // Between the two events the call is running, and no longer waiting on the work.
+    expect(only(done).status).toBe("running");
+    expect(isToolWorking(only(done))).toBe(false);
+
+    const item = only(applyEvent(done, result));
+    expect(item.status).toBe("done");
+    expect(item.content).toBe("report");
+    expect(item.task).toEqual({ state: "completed", statusMessage: "Crunching the numbers" });
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("still ends as a result when the result arrives before the start", () => {
+    const item = only(applyEvents([], [result, called, started]));
+    expect(item.status).toBe("done");
+    expect(item.content).toBe("report");
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("still ends as an error when the error arrives before the start", () => {
+    const item = only(applyEvents([], [error, started]));
+    expect(item.status).toBe("failed");
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("stays finished when history replays the whole run", () => {
+    const run = [called, started, finished("e3", "WIDGET_TOOL_TASK_STATE_COMPLETED"), result];
+    const item = only(applyEvents(applyEvents([], run), run));
+    expect(item.status).toBe("done");
+    expect(item.task?.state).toBe("completed");
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("does not return to working when the start is replayed after the work ended", () => {
+    const item = only(applyEvents([], [called, started, finished("e3", "WIDGET_TOOL_TASK_STATE_COMPLETED"), started]));
+    expect(item.task?.state).toBe("completed");
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("stops looking like working when the work ends badly and no error follows", () => {
+    const endings: Array<[string, string]> = [
+      ["WIDGET_TOOL_TASK_STATE_FAILED", "failed"],
+      ["WIDGET_TOOL_TASK_STATE_CANCELLED", "cancelled"],
+      ["WIDGET_TOOL_TASK_STATE_LOST", "lost"],
+      ["WIDGET_TOOL_TASK_STATE_TIMED_OUT", "timedOut"],
+    ];
+    for (const [wire, state] of endings) {
+      const item = only(applyEvents([], [called, started, finished("e3", wire)]));
+      expect(item.status).toBe("failed");
+      expect(item.task?.state).toBe(state);
+      expect(isToolWorking(item)).toBe(false);
+    }
+  });
+
+  it("ends as failed when the error follows a bad ending", () => {
+    const item = only(applyEvents([], [called, started, finished("e3", "WIDGET_TOOL_TASK_STATE_TIMED_OUT"), error]));
+    expect(item.status).toBe("failed");
+    expect(item.task?.state).toBe("timedOut");
+  });
+
+  it("treats an ending it does not know as the end of the work", () => {
+    const item = only(applyEvents([], [called, started, finished("e3", "WIDGET_TOOL_TASK_STATE_FROM_THE_FUTURE")]));
+    expect(item.status).toBe("failed");
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("keeps a result that was folded before a bad ending", () => {
+    const item = only(applyEvents([], [called, started, result, finished("e3", "WIDGET_TOOL_TASK_STATE_FAILED")]));
+    expect(item.status).toBe("done");
+    expect(isToolWorking(item)).toBe(false);
+  });
+
+  it("keeps the working call in the active run and still owes a reply", () => {
+    const items = applyEvents([], [called, started]);
+    expect(activeTools(items).map((t) => t.toolCallId)).toEqual(["tc1"]);
+    expect(awaitingReply(items)).toBe(true);
+  });
+
+  it("folds a request for input raised during the work into its own item, and the call keeps working", () => {
+    const request: WidgetElicitation = {
+      id: "el1",
+      toolCallId: "tc1",
+      turnSequence: 1,
+      requestKey: "0001",
+      message: "Which quarter?",
+      state: "WIDGET_ELICITATION_STATE_PENDING",
+      createdAt: "2026-08-14T00:00:00Z",
+    };
+    const asked = event({
+      id: "e3",
+      type: "toolElicitationRequested",
+      toolElicitationRequested: { toolCallId: "tc1", elicitation: request, tool },
+    });
+    const items = applyEvents([], [called, started, asked]);
+    expect(items.map((i) => i.kind)).toEqual(["tool", "elicitation"]);
+    expect(isToolWorking(items[0] as ToolItem)).toBe(true);
+    expect(isElicitationOpen(items[1] as ElicitationItem)).toBe(true);
+    expect(activeTools(items).map((t) => t.toolCallId)).toEqual(["tc1"]);
+    expect(awaitingReply(items)).toBe(false);
+  });
+});
+
 describe("tool call arguments", () => {
   const tool = { id: "tool_1", name: "SetModel" };
 
@@ -417,5 +573,355 @@ describe("sequence order", () => {
     const items = applyEvents([], [reply("objevt_b", 2), reply("objevt_b_copy", 2)]);
 
     expect(items).toHaveLength(1);
+  });
+});
+
+describe("elicitations", () => {
+  const TOOL = { id: "tool_book", name: "BookTable" };
+
+  function elicitation(id: string, overrides: Partial<WidgetElicitation> = {}): WidgetElicitation {
+    return {
+      id,
+      toolCallId: "tc1",
+      turnSequence: 1,
+      requestKey: id,
+      message: `Question ${id}`,
+      state: "WIDGET_ELICITATION_STATE_PENDING",
+      createdAt: "2026-08-14T00:00:00Z",
+      ...overrides,
+    };
+  }
+
+  function requested(eventId: string, request: WidgetElicitation, sequence?: number): WidgetEvent {
+    return event({
+      id: eventId,
+      sequence,
+      type: "toolElicitationRequested",
+      toolElicitationRequested: { toolCallId: request.toolCallId, elicitation: request, tool: TOOL },
+    });
+  }
+
+  function responded(eventId: string, elicitationId: string, action: string, content?: Record<string, unknown>): WidgetEvent {
+    return event({
+      id: eventId,
+      type: "toolElicitationResponded",
+      toolElicitationResponded: { toolCallId: "tc1", elicitationId, action, content },
+    });
+  }
+
+  const called = event({ id: "e1", type: "toolCalled", toolCalled: { toolCallId: "tc1", tool: TOOL } });
+  const elicitations = (items: TimelineItem[]) => items.filter((i): i is ElicitationItem => i.kind === "elicitation");
+
+  it("folds a request into an item carrying the elicitation, its state and its tool", () => {
+    const request = elicitation("a");
+    const items = applyEvents([], [called, requested("e2", request)]);
+    expect(items.map((i) => i.kind)).toEqual(["tool", "elicitation"]);
+    expect(items[1]).toMatchObject({
+      kind: "elicitation",
+      id: "a",
+      toolCallId: "tc1",
+      tool: TOOL,
+      elicitation: request,
+      state: "WIDGET_ELICITATION_STATE_PENDING",
+    });
+    expect(elicitations(items)[0].response).toBeUndefined();
+  });
+
+  it("records the response when the request is answered", () => {
+    const items = applyEvents([], [
+      called,
+      requested("e2", elicitation("a")),
+      responded("e3", "a", "WIDGET_ELICITATION_ACTION_ACCEPT", { name: "Ada" }),
+    ]);
+    expect(elicitations(items)[0]).toMatchObject({
+      state: "WIDGET_ELICITATION_STATE_RESPONDED",
+      response: { action: "WIDGET_ELICITATION_ACTION_ACCEPT", content: { name: "Ada" } },
+    });
+  });
+
+  it("orders the requests of one round by request key, whatever order they arrive in", () => {
+    const a = elicitation("a");
+    const b = elicitation("b");
+    const c = elicitation("c");
+    const forward = applyEvents([], [called, requested("e2", a), requested("e3", b), requested("e4", c)]);
+    const shuffled = applyEvents([], [called, requested("e3", c), requested("e4", a), requested("e2", b)]);
+    expect(elicitations(forward).map((i) => i.id)).toEqual(["a", "b", "c"]);
+    expect(elicitations(shuffled).map((i) => i.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("orders a round by request key even when sequences disagree", () => {
+    const items = applyEvents([], [
+      event({ id: "m1", sequence: 1, type: "userMessage", userMessage: { content: "hi" } }),
+      requested("e3", elicitation("b"), 3),
+      requested("e4", elicitation("a"), 4),
+      event({ id: "m2", sequence: 5, type: "assistantMessage", assistantMessage: { content: "done" } }),
+    ]);
+    expect(items.map((i) => i.id)).toEqual(["m1", "a", "b", "m2"]);
+  });
+
+  it("keeps rounds and tool calls apart: a later round stays after an earlier one", () => {
+    const items = applyEvents([], [
+      called,
+      requested("e2", elicitation("z", { turnSequence: 1 })),
+      requested("e3", elicitation("a", { turnSequence: 2 })),
+      requested("e4", elicitation("0", { toolCallId: "tc2" })),
+    ]);
+    expect(elicitations(items).map((i) => i.id)).toEqual(["z", "a", "0"]);
+  });
+
+  it("does not reopen an answered request when its request event is replayed", () => {
+    const log = [called, requested("e2", elicitation("a")), responded("e3", "a", "WIDGET_ELICITATION_ACTION_DECLINE")];
+    const items = applyEvents([], log);
+    const replayed = applyEvents(items, log);
+    expect(replayed).toEqual(items);
+    expect(elicitations(replayed)[0].state).toBe("WIDGET_ELICITATION_STATE_RESPONDED");
+  });
+
+  it("adds no item for a response to a request it has not seen", () => {
+    const items = applyEvents([], [called]);
+    expect(applyEvent(items, responded("e3", "missing", "WIDGET_ELICITATION_ACTION_ACCEPT"))).toBe(items);
+  });
+
+  it("holds a response folded before its request and applies it when the request arrives", () => {
+    const items = applyEvents([], [
+      called,
+      responded("e3", "a", "WIDGET_ELICITATION_ACTION_ACCEPT", { name: "Ada" }),
+      // Other events fold in between: the response is not lost along the way.
+      event({ id: "m1", type: "assistantMessageDelta", assistantMessageDelta: { completionId: "c1", text: "…" } }),
+      event({ id: "s1", type: "stateChanged", stateChanged: { toState: "WIDGET_OBJECTIVE_STATE_WAITING" } }),
+      requested("e2", elicitation("a")),
+      requested("e4", elicitation("b")),
+    ]);
+    expect(elicitations(items).map((i) => [i.id, i.state])).toEqual([
+      ["a", "WIDGET_ELICITATION_STATE_RESPONDED"],
+      ["b", "WIDGET_ELICITATION_STATE_PENDING"],
+    ]);
+    expect(elicitations(items)[0].response).toEqual({ action: "WIDGET_ELICITATION_ACTION_ACCEPT", content: { name: "Ada" } });
+  });
+
+  it("keeps an early response through a read from the API", () => {
+    const early = applyEvents([], [called, requested("e4", elicitation("b")), responded("e3", "a", "WIDGET_ELICITATION_ACTION_DECLINE")]);
+    const read = applyElicitations(early, [elicitation("b", { state: "WIDGET_ELICITATION_STATE_EXPIRED" })]);
+    const items = applyEvent(read, requested("e2", elicitation("a")));
+    expect(elicitations(items).find((i) => i.id === "a")).toMatchObject({
+      state: "WIDGET_ELICITATION_STATE_RESPONDED",
+      response: { action: "WIDGET_ELICITATION_ACTION_DECLINE" },
+    });
+  });
+
+  it("learns expiry and cancellation from elicitations read from the API", () => {
+    const items = applyEvents([], [called, requested("e2", elicitation("a")), requested("e3", elicitation("b"))]);
+    const next = applyElicitations(items, [
+      elicitation("a", { state: "WIDGET_ELICITATION_STATE_EXPIRED" }),
+      elicitation("b", { state: "WIDGET_ELICITATION_STATE_CANCELLED" }),
+      elicitation("unknown", { state: "WIDGET_ELICITATION_STATE_EXPIRED" }),
+    ]);
+    expect(elicitations(next).map((i) => i.state)).toEqual([
+      "WIDGET_ELICITATION_STATE_EXPIRED",
+      "WIDGET_ELICITATION_STATE_CANCELLED",
+    ]);
+    expect(next).toHaveLength(items.length);
+    expect(elicitations(next).every((i) => !isElicitationOpen(i))).toBe(true);
+  });
+
+  it("returns the same timeline when a read changes nothing, and never reopens a closed request", () => {
+    const items = applyEvents([], [called, requested("e2", elicitation("a"))]);
+    expect(applyElicitations(items, [elicitation("a")])).toBe(items);
+    const expired = applyElicitations(items, [elicitation("a", { state: "WIDGET_ELICITATION_STATE_EXPIRED" })]);
+    expect(applyElicitations(expired, [elicitation("a")])).toBe(expired);
+  });
+
+  it("keeps the running tool call active while its request is in the thread", () => {
+    const items = applyEvents([], [called, requested("e2", elicitation("a"))]);
+    expect(activeTools(items).map((t) => t.toolCallId)).toEqual(["tc1"]);
+  });
+
+  it("owes no reply while a request is open, and owes one again once every request is answered", () => {
+    const open = applyEvents([], [called, requested("e2", elicitation("a")), requested("e3", elicitation("b"))]);
+    expect(awaitingReply(open)).toBe(false);
+    const one = applyEvent(open, responded("e4", "b", "WIDGET_ELICITATION_ACTION_ACCEPT", {}));
+    expect(awaitingReply(one)).toBe(false);
+    const both = applyEvent(one, responded("e5", "a", "WIDGET_ELICITATION_ACTION_DECLINE"));
+    expect(awaitingReply(both)).toBe(true);
+  });
+});
+
+describe("events of a sub-agent", () => {
+  const RESEARCHER = { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c" };
+  const WRITER = { conversationId: "sub2", agentName: "Writer", parentConversationId: "c" };
+  const LOOKUP = { id: "tool_lookup", name: "Lookup" };
+
+  it("puts the sub-agent on its tool call and keeps it through the call's lifecycle", () => {
+    const items = applyEvents([], [
+      event({ id: "e1", type: "toolApprovalRequested", origin: RESEARCHER, toolApprovalRequested: { toolCallId: "tc1", tool: LOOKUP } }),
+      event({ id: "e2", type: "toolApproved", origin: RESEARCHER, toolApproved: { toolCallId: "tc1" } }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: "tool", status: "approved", origin: RESEARCHER });
+  });
+
+  it("puts the sub-agent on a request for input", () => {
+    const elicitation = {
+      id: "el1", toolCallId: "tc1", turnSequence: 1, requestKey: "0001", message: "Which account?",
+      state: "WIDGET_ELICITATION_STATE_PENDING", createdAt: "2026-08-14T00:00:00Z",
+    };
+    const items = applyEvents([], [
+      event({ id: "e1", type: "toolElicitationRequested", origin: RESEARCHER, toolElicitationRequested: { toolCallId: "tc1", elicitation, tool: LOOKUP } }),
+    ]);
+    expect(items[0]).toMatchObject({ kind: "elicitation", id: "el1", origin: RESEARCHER });
+  });
+
+  it("leaves the conversation's own items without an origin", () => {
+    const items = applyEvents([], [
+      event({ id: "e1", sequence: 1, type: "toolCalled", toolCalled: { toolCallId: "tc1", tool: LOOKUP } }),
+    ]);
+    expect(items[0]).not.toHaveProperty("origin");
+  });
+
+  it("keeps a sub-agent's item where it arrived, between the conversation's own events", () => {
+    const items = applyEvents([], [
+      event({ id: "e1", sequence: 1, type: "userMessage", userMessage: { content: "go" } }),
+      event({ id: "e2", type: "toolCalled", origin: RESEARCHER, toolCalled: { toolCallId: "tc1", tool: LOOKUP } }),
+      event({ id: "e3", sequence: 2, type: "assistantMessage", assistantMessage: { content: "done" } }),
+      event({ id: "e4", type: "toolCalled", origin: WRITER, toolCalled: { toolCallId: "tc2", tool: LOOKUP } }),
+    ]);
+    expect(items.map((item) => item.id)).toEqual(["e1", "e2", "e3", "e4"]);
+  });
+
+  it("does not read a sub-agent's state change, error or message as the conversation's own", () => {
+    const streaming = applyEvents([], [
+      event({ id: "e1", type: "assistantMessageDelta", assistantMessageDelta: { completionId: "cmp1", text: "Working on" } }),
+    ]);
+    const next = applyEvents(streaming, [
+      event({ id: "e2", type: "stateChanged", origin: RESEARCHER, stateChanged: { toState: "WIDGET_OBJECTIVE_STATE_FINALIZED" } }),
+      event({ id: "e3", type: "error", origin: RESEARCHER, error: { message: "sub-agent failed" } }),
+      event({ id: "e4", type: "assistantMessage", origin: RESEARCHER, assistantMessage: { content: "never shown" } }),
+    ]);
+    expect(next).toBe(streaming);
+  });
+});
+
+describe("applySubAgents", () => {
+  const at = (seconds: number) => new Date(Date.UTC(2026, 7, 14, 0, 0, seconds)).toISOString();
+  const started = (id: string, name: string, seconds = 0) =>
+    event({ id: `s_${id}`, createdAt: at(seconds), type: "subAgentStarted", subAgentStarted: { conversationId: id, agentName: name } });
+  const updated = (id: string, name: string, status: string, seconds = 0) =>
+    event({ id: `u_${id}_${status}`, createdAt: at(seconds), type: "subAgentUpdated", subAgentUpdated: { conversationId: id, agentName: name, status } });
+
+  it("lists a started sub-agent as working, under the conversation that started it", () => {
+    expect(applySubAgents([], [started("sub1", "Researcher")])).toEqual([
+      { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c", state: "working", updatedAt: at(0) },
+    ]);
+  });
+
+  it("follows a sub-agent's status to its end", () => {
+    const subAgents = applySubAgents([], [
+      started("sub1", "Researcher"),
+      updated("sub1", "Researcher", "WIDGET_SUB_AGENT_STATUS_RUNNING", 1),
+      updated("sub1", "Researcher", "WIDGET_SUB_AGENT_STATUS_COMPLETED", 2),
+    ]);
+    expect(subAgents).toHaveLength(1);
+    expect(subAgents[0]).toMatchObject({ state: "completed", updatedAt: at(2) });
+    expect(isSubAgentWorking(subAgents[0])).toBe(false);
+  });
+
+  it("keeps sub-agents in the order they were first seen", () => {
+    const subAgents = applySubAgents([], [started("sub1", "Researcher"), started("sub2", "Writer"), updated("sub1", "Researcher", "WIDGET_SUB_AGENT_STATUS_FAILED")]);
+    expect(subAgents.map((subAgent) => [subAgent.agentName, subAgent.state])).toEqual([["Researcher", "failed"], ["Writer", "working"]]);
+  });
+
+  it("learns a sub-agent from an event that names it as its origin", () => {
+    const subAgents = applySubAgents([], [
+      event({ id: "e1", type: "toolCalled", origin: { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c" }, toolCalled: { toolCallId: "tc1" } }),
+    ]);
+    expect(subAgents).toMatchObject([{ conversationId: "sub1", agentName: "Researcher", parentConversationId: "c", state: "working" }]);
+  });
+
+  it("names a nested sub-agent's parent as the sub-agent that started it", () => {
+    const nested = event({
+      id: "s_nested", type: "subAgentStarted", origin: { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c" },
+      subAgentStarted: { conversationId: "sub9", agentName: "Fetcher" },
+    });
+    const subAgents = applySubAgents([], [started("sub1", "Researcher"), nested]);
+    expect(subAgents.find((subAgent) => subAgent.conversationId === "sub9")?.parentConversationId).toBe("sub1");
+  });
+
+  it("leaves the state alone for a status it does not know, and returns the same list when nothing changed", () => {
+    const subAgents = applySubAgents([], [started("sub1", "Researcher")]);
+    expect(applySubAgents(subAgents, [updated("sub1", "Researcher", "WIDGET_SUB_AGENT_STATUS_FROM_THE_FUTURE")])).toBe(subAgents);
+    expect(applySubAgents(subAgents, [started("sub1", "Researcher")])).toBe(subAgents);
+    expect(applySubAgents(subAgents, [event({ id: "m", type: "userMessage", userMessage: { content: "hi" } })])).toBe(subAgents);
+  });
+
+  it("counts a sub-agent as active while it works, and after it stops until the agent's next message", () => {
+    const subAgents = applySubAgents([], [
+      started("sub1", "Researcher", 1),
+      updated("sub1", "Researcher", "WIDGET_SUB_AGENT_STATUS_COMPLETED", 3),
+      started("sub2", "Writer", 4),
+    ]);
+    const before = applyEvents([], [event({ id: "m1", sequence: 1, createdAt: at(0), type: "userMessage", userMessage: { content: "go" } })]);
+    expect(activeSubAgents(subAgents, before).map((subAgent) => subAgent.agentName)).toEqual(["Researcher", "Writer"]);
+
+    const after = applyEvents(before, [event({ id: "m2", sequence: 2, createdAt: at(5), type: "assistantMessage", assistantMessage: { content: "done" } })]);
+    expect(activeSubAgents(subAgents, after).map((subAgent) => subAgent.agentName)).toEqual(["Writer"]);
+  });
+});
+
+describe("a sub-agent beside a conversation that keeps talking", () => {
+  const at = (seconds: number) => new Date(Date.UTC(2026, 7, 14, 0, 0, seconds)).toISOString();
+  const RESEARCHER = { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c" };
+  const LOOKUP = { id: "tool_lookup", name: "Lookup" };
+  const started = event({ id: "s1", sequence: 1, createdAt: at(1), type: "subAgentStarted", subAgentStarted: { conversationId: "sub1", agentName: "Researcher" } });
+  const approval = event({ id: "a1", createdAt: at(2), type: "toolApprovalRequested", origin: RESEARCHER, toolApprovalRequested: { toolCallId: "tc1", tool: LOOKUP } });
+  const reply = event({ id: "m1", sequence: 2, createdAt: at(3), type: "assistantMessage", assistantMessage: { content: "I've asked the Researcher." } });
+  const stopped = (status: string) =>
+    event({ id: `u_${status}`, sequence: 3, createdAt: at(4), type: "subAgentUpdated", subAgentUpdated: { conversationId: "sub1", agentName: "Researcher", status } });
+
+  it("keeps a sub-agent's approval request in flight after the agent's next message", () => {
+    const events = [started, approval, reply];
+    const items = applyEvents([], events);
+    const subAgents = applySubAgents([], events);
+
+    expect(activeTools(items)).toEqual([]);
+    expect(activeToolsWithSubAgents(items, subAgents).map((item) => item.toolCallId)).toEqual(["tc1"]);
+  });
+
+  it("drops a sub-agent's open call once the sub-agent has stopped", () => {
+    const events = [started, approval, reply, stopped("WIDGET_SUB_AGENT_STATUS_FAILED")];
+    expect(activeToolsWithSubAgents(applyEvents([], events), applySubAgents([], events))).toEqual([]);
+  });
+
+  it("leaves the conversation's own calls to the trailing run", () => {
+    const own = event({ id: "o1", sequence: 2, createdAt: at(2), type: "toolApprovalRequested", toolApprovalRequested: { toolCallId: "tc9", tool: LOOKUP } });
+    const before = applyEvents([], [own]);
+    expect(activeToolsWithSubAgents(before, []).map((item) => item.toolCallId)).toEqual(["tc9"]);
+    const after = applyEvents(before, [reply]);
+    expect(activeToolsWithSubAgents(after, [])).toEqual(activeTools(after));
+  });
+
+  it("reads a sub-agent's own state change, which is the only word of a cancellation", () => {
+    const cancelled = event({ id: "c1", createdAt: at(4), type: "stateChanged", origin: RESEARCHER, stateChanged: { toState: "WIDGET_OBJECTIVE_STATE_CANCELLED" } });
+    const subAgents = applySubAgents([], [started, cancelled]);
+    expect(subAgents[0]).toMatchObject({ state: "cancelled", updatedAt: at(4) });
+  });
+
+  it("shows a sub-agent that stopped and was asked again as working", () => {
+    const again = event({ id: "a2", createdAt: at(6), type: "toolCalled", origin: RESEARCHER, toolCalled: { toolCallId: "tc2", tool: LOOKUP } });
+    const waiting = applySubAgents([], [started, stopped("WIDGET_SUB_AGENT_STATUS_WAITING")]);
+    expect(waiting[0].state).toBe("waiting");
+    expect(applySubAgents(waiting, [again])[0]).toMatchObject({ state: "working", updatedAt: at(6) });
+  });
+
+  it("does not take a result or an answer as a sign of work", () => {
+    const waiting = applySubAgents([], [started, stopped("WIDGET_SUB_AGENT_STATUS_WAITING")]);
+    const result = event({ id: "r1", createdAt: at(6), type: "toolResult", origin: RESEARCHER, toolResult: { toolCallId: "tc1", tool: LOOKUP } });
+    expect(applySubAgents(waiting, [result])).toBe(waiting);
+  });
+
+  it("shows no sub-agent as working once the conversation has ended", () => {
+    const subAgents = applySubAgents([], [started]);
+    const items = applyEvents([], [started]);
+    expect(activeSubAgents(subAgents, items)).toHaveLength(1);
+    expect(activeSubAgents(subAgents, items, { ended: true })).toEqual([]);
   });
 });

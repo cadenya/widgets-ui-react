@@ -2,7 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import { encodePageToolResult, usePageToolsStore, type PageToolHandler, type PageToolInvocation } from "./page-tools.js";
-import { activeTools, type TimelineItem } from "./timeline.js";
+import { activeToolsWithSubAgents, type SubAgent, type TimelineItem } from "./timeline.js";
+
+const NO_SUB_AGENTS: SubAgent[] = [];
 
 type SubmitResult = (toolCallId: string, content: string) => Promise<void>;
 
@@ -18,13 +20,16 @@ async function execute(handler: PageToolHandler, invocation: PageToolInvocation)
  * Executes each pending page tool call once per mount, only after complete
  * history is available, and submits its result. ConversationsPanel runs this
  * itself; custom thread UIs built from useConversation call it with the
- * thread timeline, whether history is ready, and setToolCallContent. Returns
- * a delivery error message, or null.
+ * thread timeline, whether history is ready, and setToolCallContent. Pass
+ * the hook's subAgents as well so a sub-agent's page tool call runs even
+ * after the conversation's agent has spoken again. Returns a delivery error
+ * message, or null.
  */
 export function usePageToolExecution(
   timeline: TimelineItem[],
   enabled: boolean,
   submit: SubmitResult,
+  subAgents: SubAgent[] = NO_SUB_AGENTS,
 ): string | null {
   const store = usePageToolsStore();
   const executed = useRef(new Set<string>());
@@ -32,7 +37,7 @@ export function usePageToolExecution(
 
   useEffect(() => {
     if (!store || !enabled) return;
-    for (const item of activeTools(timeline)) {
+    for (const item of activeToolsWithSubAgents(timeline, subAgents)) {
       if (item.status !== "running" || !item.tool || executed.current.has(item.toolCallId)) continue;
       const handler = store.resolve(item.tool);
       if (!handler) continue;
@@ -48,7 +53,7 @@ export function usePageToolExecution(
           });
         });
     }
-  }, [timeline, enabled, store, submit]);
+  }, [timeline, enabled, store, submit, subAgents]);
 
   return error?.submit === submit ? error.message : null;
 }

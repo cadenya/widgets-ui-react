@@ -77,15 +77,25 @@ while the call is active — including bare tools the page executes itself:
 ```
 
 Keys are the tool's canonical `tool_…` id or your own external id (bare or as
-`external_id:<value>`; external id wins). `submit` posts
+`external_id:<value>`), or `name:<name>` for any tool, including MCP tools
+whose ids change each session. The name is `tool.name` from widget events
+(the display name, which may be an MCP tool's title). Lookup tries external
+id, then tool id, then name. Names should be unique among tools using the
+same renderer registry.
+`submit` posts
 `setToolCallContent` — the result reaches the conversation as a `toolResult`
 event and unblocks the agent.
 
-`args` carries the call's arguments and `result` the tool's output, each
-only when the workspace opted that tool into exposing it to widget sessions
-(argument exposure is a tool-set overlay setting; result sharing is
-per-tool). Both are `undefined` otherwise — treat them as untyped and
-validate before rendering.
+`args` carries the call's final arguments when an enabled matching tool set
+rule (or the tool's own actions) sets `widgetArgumentExposure.enabled: true`.
+An empty rule `when` matches every tool in the set. Client tool arguments
+are always included. Otherwise `args` is `undefined`; validate it before
+rendering.
+
+`result` is reserved for result sharing and is currently `undefined`. There
+is no per-tool result-sharing setting yet. Result events report completion
+and tool identity without the result body; read results through your server
+using the public API if your application needs them.
 
 ### Persistent tool cards
 
@@ -103,6 +113,107 @@ component or the default chip), persists after the reply, and is restored
 with its `args` and `result` when the conversation is reopened. Nothing
 re-executes on reload — page tools only fire for calls still running, and
 bare tools that already have a result fold to `done`.
+
+## Requests for input (elicitation)
+
+An MCP tool can pause while it runs and ask the visitor for input. Each
+request appears in the thread as a form built from the schema the tool asked
+for: a checkbox for a boolean, a text input for a string (`email`, `uri`,
+`date` and `date-time` formats get the matching input type), a number input
+for a `number` or `integer`, a select for a choice of constants (`enum`
+labelled by `enumNames`, or `oneOf`/`anyOf` of `{const, title}`; constants
+may be strings or numbers and are submitted with their own type), and a
+checkbox group for an `array` whose `items` are such a choice, submitted as
+an array. A schema without properties is a plain confirmation. A schema with
+any other property shape (a nested object, an array of free values) cannot be
+collected: the request says it can't be answered here and can only be
+declined. The visitor
+submits or declines; the form then gives way to a read-only view of the
+answer, which stays in the thread and comes back when the conversation is
+reopened. Several requests made at once render as separate forms in a stable
+order, and the tool continues once each has a response.
+
+If the API rejects the submitted content, each field violation shows on its
+field and the form stays open. A request that expired or was cancelled shows
+its form disabled and says why. Neither has an event, so `useConversation`
+reads the conversation's elicitations after loading history, and the ones
+still open when a tool call or the run ends and when one is due to expire
+(checking again with a growing delay while the server still reports it
+open).
+
+`ConversationsPanel` needs no configuration for this. In a custom layout,
+pass the hook's `acceptElicitation` and `declineElicitation` to
+`MessageThread` (`onAcceptElicitation`, `onDeclineElicitation`); a button
+without its handler is disabled. Or draw the requests yourself with
+`renderElicitation={(item) => …}`.
+
+## Sub-agents
+
+An agent can hand work to sub-agents. When the agent's variation has
+**Sub-agent events in widget conversations** set to *Requests for input* or
+*All activity*, a sub-agent's events arrive on the conversation's own stream
+and history. Each one carries an `origin`:
+
+```ts
+event.origin; // { conversationId, agentName, parentConversationId }
+```
+
+`origin.conversationId` is the sub-agent's own conversation. An event
+without an `origin` is the conversation's own. A sub-agent's messages are
+never sent.
+
+`ConversationsPanel` needs no configuration: the activity bar groups each
+sub-agent's tool calls under its name with a chip that reads "is working"
+until the sub-agent stops, and a sub-agent's approval or request for input
+is labelled with its name. The agent does not wait for its sub-agents, so a
+sub-agent's approval request stays in the bar after the agent's next message,
+for as long as that sub-agent works.
+
+In a custom layout:
+
+* `ToolItem` and `ElicitationItem` have an optional `origin`. There is no new
+  item kind, so an exhaustive switch over `item.kind` keeps compiling.
+* `useConversation` returns `subAgents`: every sub-agent whose events reach
+  the conversation, nested ones included (`parentConversationId` says who
+  started it), with its `agentName` and `state` (`working`, `waiting`,
+  `completed`, `failed`, `cancelled`, `timedOut`). `activeSubAgents(subAgents,
+  timeline, { ended })` narrows it to the ones to show as the current run;
+  pass `ended` once the conversation is closed. `SubAgentActivity` draws one
+  as a chip.
+* Use `activeToolsWithSubAgents(timeline, subAgents)` in place of
+  `activeTools(timeline)` for an activity area. It adds each working
+  sub-agent's open calls wherever they sit in the timeline.
+* A custom tool component receives the call's `origin`.
+* Pass `subAgents` as the fourth argument of `usePageToolExecution` so a
+  sub-agent's page tool call runs.
+* The hook's `approveToolCall`, `denyToolCall`, `setToolCallContent`,
+  `acceptElicitation` and `declineElicitation` take the same arguments as
+  before and send a sub-agent's answer to the sub-agent's conversation for
+  you.
+
+If you call the API client yourself, pass `origin.conversationId` as the
+conversation id when you approve, deny or set the content of a sub-agent's
+tool call, and when you read or answer its request for input. Every other
+call (messages, history, the stream) takes the conversation's own id; a
+sub-agent's id is not found there.
+
+At *Requests for input* only what the visitor acts on is sent: approval
+requests and their decisions, requests for input and their answers, and calls
+to bare tools. The results of those calls are not, so a sub-agent's call does
+not reach "done" at this level; it leaves the activity area when its
+sub-agent stops. One consequence:
+
+* A sub-agent's page tool call that is still shown when the conversation is
+  reopened runs again. Keep page tools that sub-agents call safe to repeat,
+  or use *All activity*, where the result arrives and settles the call.
+
+A sub-agent that is cancelled is reported at both levels, by its own
+`stateChanged` event.
+
+Upgrade this package before you set a variation to *All activity*. At that
+level a sub-agent's state changes are sent too, and versions before sub-agent
+support read them as the conversation's own, so a sub-agent that finishes
+would show the conversation as finished.
 
 ## Widgets Tools template
 
@@ -133,7 +244,7 @@ wait for an answer that never comes. To restyle a tool, pass your own
 component: `<WidgetTools components={{ askUser: MyAskUser }} />`.
 
 The components read the call's exposed `args`, which the template's widget
-argument exposure overlay turns on. Model-supplied URLs render only when
+argument exposure rule turns on. Model-supplied URLs render only when
 they are absolute `http(s)` URLs. `AskUser`, `DisplayDetails` and
 `WIDGET_TOOL_IDS` are exported too, for custom layouts.
 
@@ -190,11 +301,16 @@ them with `<QueuedMessages>` directly above a `<Composer attachedTop>`.
 
 `ConversationsPanel` is the batteries-included surface. For your own layout,
 compose the exported pieces: `ConversationList`, `MessageThread`, `Composer`,
-`QueuedMessages`, `ToolActivity`, the hooks (`useConversations`, `useConversation`,
+`QueuedMessages`, `ToolActivity`, `ElicitationForm`, the hooks (`useConversations`, `useConversation`,
 `useWidgetConfig`), the event→timeline projection (`applyEvents`,
 `activeTools`, `awaitingReply`), and `createAuthFetch`. `MessageThread`
 takes a `renderTool={(item) => …}` callback to draw tool items inline from
-their folded state (`status`, `tool`, `args`, `content`).
+their folded state (`status`, `tool`, `args`, `content`). To build your own
+elicitation form, `elicitationFields`, `initialElicitationValues`,
+`elicitationContent` and `elicitationViolations` map a requested schema to
+controls, a form's values to the content to submit, and a rejected
+submission to per-field errors; `applyElicitations` folds elicitations read
+from the API into a timeline.
 
 ## Develop
 
