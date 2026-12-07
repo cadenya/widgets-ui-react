@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { Box, Flex, Text } from "@radix-ui/themes";
 import { WidgetClientProvider } from "../context.js";
 import { createMockClient, type MockClientOptions } from "./mock-client.js";
-import { CONVERSATIONS, CONVERSATION_EVENTS } from "./fixtures.js";
+import { CONVERSATIONS, CONVERSATION_ELICITATIONS, CONVERSATION_EVENTS } from "./fixtures.js";
 
 export interface MockProviderProps extends MockClientOptions {
   /** Start with the fixture conversations loaded (default true). */
@@ -20,6 +20,7 @@ export function MockProvider({ seeded = true, children, ...options }: MockProvid
       createMockClient({
         conversations: seeded ? CONVERSATIONS : [],
         events: seeded ? CONVERSATION_EVENTS : {},
+        elicitations: seeded ? CONVERSATION_ELICITATIONS : {},
         ...options,
       }),
     // Options are story args; a change to any of them means a new backend.

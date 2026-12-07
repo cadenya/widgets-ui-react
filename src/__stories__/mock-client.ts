@@ -4,17 +4,23 @@
  * Implements exactly the surface the hooks use (config.retrieveWidget,
  * conversations.list/create/listEvents/streamEvents/continue/listQueuedMessages/
  * removeQueuedMessage/approveToolCall/
- * denyToolCall/setToolCallContent) on top of a per-conversation event log,
+ * denyToolCall/setToolCallContent/listElicitations/retrieveElicitation/
+ * respondToElicitation) on top of a per-conversation event log,
  * and runs a scripted "agent" that answers visitor messages by emitting
  * events into that log — so the real hooks, timeline reducer, and
  * components run unmodified against a live-feeling backend.
  */
+import { APIError } from "@cadenya/widgets";
 import type {
   CadenyaWidgets,
   WidgetConfig,
   WidgetConversation,
+  WidgetElicitation,
+  WidgetElicitationResponse,
   WidgetEvent,
+  WidgetEventOrigin,
   WidgetQueuedMessage,
+  WidgetSubAgentUpdatedEventStatus,
   WidgetToolReference,
 } from "@cadenya/widgets";
 
@@ -43,8 +49,45 @@ export interface AgentContext {
   waitForDecision: (toolCallId: string) => Promise<"approved" | "denied">;
   /** Resolves with the content the page/tool component submits for a bare call. */
   waitForToolContent: (toolCallId: string) => Promise<string>;
+  /**
+   * Ask the visitor for input on behalf of a running tool call: opens one
+   * elicitation per request (one round) and resolves with them once every
+   * one has a response, as the real tool waits for its whole round.
+   */
+  elicit: (toolCallId: string, tool: WidgetToolReference, requests: ElicitationRequest[], opts?: { turnSequence?: number }) => Promise<WidgetElicitation[]>;
   /** Fresh tool call id. */
   newToolCallId: () => string;
+  /**
+   * Start a sub-agent: announces it on this conversation and returns a
+   * handle whose events arrive here carrying the sub-agent as their origin.
+   */
+  startSubAgent: (agentName: string) => MockSubAgent;
+}
+
+/** A sub-agent of a mock conversation. */
+export interface MockSubAgent {
+  /** The sub-agent's own conversation id: what its approvals and answers are sent to. */
+  conversationId: string;
+  /** Append one of the sub-agent's events to the parent conversation. */
+  emit: (event: EventInput) => WidgetEvent;
+  /** Ask the visitor for input on behalf of one of the sub-agent's tool calls. */
+  elicit: AgentContext["elicit"];
+  /** Report the sub-agent's status on the parent conversation. */
+  update: (status: WidgetSubAgentUpdatedEventStatus) => WidgetEvent;
+}
+
+/** One request for input in a round. */
+export interface ElicitationRequest {
+  message: string;
+  requestedSchema?: Record<string, unknown>;
+  /** Defaults to the request's position in the round. */
+  requestKey?: string;
+}
+
+/** A google.rpc field violation, as the respond endpoint reports them. */
+export interface FieldViolation {
+  field: string;
+  description: string;
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -77,6 +120,10 @@ export interface MockClientOptions {
   thinkTime?: number;
   /** Make approveToolCall()/denyToolCall() reject with this message. */
   decisionError?: string;
+  /** Preloaded elicitations per conversation id, as the API reads them now. */
+  elicitations?: Record<string, WidgetElicitation[]>;
+  /** Reject every accepted elicitation response with these field violations. */
+  elicitationViolations?: FieldViolation[];
 }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +148,13 @@ interface ConversationRecord {
   events: WidgetEvent[];
   /** Messages sent while the agent was responding, waiting for its next turn. */
   queued: WidgetQueuedMessage[];
+  elicitations: WidgetElicitation[];
   subscribers: Set<Subscriber>;
+  /**
+   * Set on a sub-agent's record. It holds the sub-agent's elicitations, is
+   * never listed, and its events are delivered on its parent conversation.
+   */
+  origin?: WidgetEventOrigin;
 }
 
 /** An open stream: durable events reach every one, deltas only those that asked. */
@@ -175,12 +228,33 @@ export function createMockClient(options: MockClientOptions = {}) {
 
   const records = new Map<string, ConversationRecord>();
   const waiters: Waiters = { decisions: new Map(), contents: new Map() };
+  const elicitationWaiters = new Map<string, () => void>();
+
+  // An open elicitation past its expiry reads as expired, as on the server.
+  const readElicitation = (elicitation: WidgetElicitation): WidgetElicitation => {
+    const open = elicitation.state === "WIDGET_ELICITATION_STATE_PENDING" || elicitation.state === "WIDGET_ELICITATION_STATE_CREATED";
+    if (open && elicitation.expiresAt && Date.parse(elicitation.expiresAt) <= Date.now()) {
+      elicitation.state = "WIDGET_ELICITATION_STATE_EXPIRED";
+    }
+    return { ...elicitation };
+  };
+
+  const findElicitation = (conversationId: string, elicitationId: string): WidgetElicitation => {
+    const elicitation = get(conversationId).elicitations.find((item) => item.id === elicitationId);
+    if (!elicitation) throw new APIError(404, { code: 5, message: "elicitation not found" });
+    return elicitation;
+  };
+
+  const setElicitationState = (conversationId: string, elicitationId: string, state: WidgetElicitation["state"]) => {
+    findElicitation(conversationId, elicitationId).state = state;
+  };
 
   for (const conversation of options.conversations ?? []) {
     records.set(conversation.id, {
       conversation: { ...conversation },
       events: [...(options.events?.[conversation.id] ?? [])],
       queued: [],
+      elicitations: (options.elicitations?.[conversation.id] ?? []).map((elicitation) => ({ ...elicitation })),
       subscribers: new Set(),
     });
   }
@@ -236,6 +310,64 @@ export function createMockClient(options: MockClientOptions = {}) {
     });
   };
 
+  // Delivers an event of ownerId where a stream would show it: a sub-agent's
+  // on its parent conversation, carrying the sub-agent as its origin.
+  const emitFrom = (ownerId: string, input: EventInput): WidgetEvent => {
+    const origin = get(ownerId).origin;
+    return origin ? emit(origin.parentConversationId!, { ...input, origin } as EventInput) : emit(ownerId, input);
+  };
+
+  // Opens one round of elicitations owned by ownerId and resolves once each
+  // has a response. The requests are announced with announce, which a
+  // sub-agent's round stamps with its origin.
+  const elicitFor = (ownerId: string, announce: (event: EventInput) => WidgetEvent): AgentContext["elicit"] =>
+    async (toolCallId, tool, requests, { turnSequence = 1 } = {}) => {
+      const opened = requests.map((request, i): WidgetElicitation => ({
+        id: ulidish("elicit"),
+        toolCallId,
+        turnSequence,
+        requestKey: request.requestKey ?? String(i + 1).padStart(4, "0"),
+        message: request.message,
+        requestedSchema: request.requestedSchema,
+        state: "WIDGET_ELICITATION_STATE_PENDING",
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+      }));
+      get(ownerId).elicitations.push(...opened);
+      const answered = Promise.all(
+        opened.map((elicitation) => new Promise<void>((resolve) => elicitationWaiters.set(elicitation.id, resolve))),
+      );
+      for (const elicitation of opened) {
+        announce({
+          type: "toolElicitationRequested",
+          toolElicitationRequested: { toolCallId, elicitation: { ...elicitation }, tool },
+        });
+      }
+      await answered;
+      return opened.map((elicitation) => ({ ...elicitation }));
+    };
+
+  const startSubAgent = (parentId: string, agentName: string): MockSubAgent => {
+    const id = ulidish("obj");
+    const now = new Date().toISOString();
+    records.set(id, {
+      conversation: { id, state: "STATE_RESPONDING", title: agentName, createdAt: now, lastActiveAt: now },
+      events: [],
+      queued: [],
+      elicitations: [],
+      subscribers: new Set(),
+      origin: { conversationId: id, agentName, parentConversationId: parentId },
+    });
+    const emitAs = (input: EventInput) => emitFrom(id, input);
+    emit(parentId, { type: "subAgentStarted", subAgentStarted: { conversationId: id, agentName } });
+    return {
+      conversationId: id,
+      emit: emitAs,
+      elicit: elicitFor(id, emitAs),
+      update: (status) => emit(parentId, { type: "subAgentUpdated", subAgentUpdated: { conversationId: id, agentName, status } }),
+    };
+  };
+
   const runAgent = async (conversationId: string, message: string): Promise<void> => {
     const record = get(conversationId);
     if (record.conversation.state !== "STATE_RESPONDING") setResponding(conversationId, true);
@@ -261,7 +393,9 @@ export function createMockClient(options: MockClientOptions = {}) {
         new Promise((resolve) => waiters.decisions.set(toolCallId, resolve)),
       waitForToolContent: (toolCallId) =>
         new Promise((resolve) => waiters.contents.set(toolCallId, resolve)),
+      elicit: elicitFor(conversationId, (input) => emit(conversationId, input)),
       newToolCallId: () => ulidish("toolcall"),
+      startSubAgent: (agentName) => startSubAgent(conversationId, agentName),
     };
     try {
       await wait(thinkTime);
@@ -294,6 +428,7 @@ export function createMockClient(options: MockClientOptions = {}) {
         await net();
         if (options.listError) throw new Error(options.listError);
         const items = [...records.values()]
+          .filter((r) => !r.origin)
           .map((r) => ({ ...r.conversation }))
           .sort((a, b) => (b.lastActiveAt ?? b.createdAt).localeCompare(a.lastActiveAt ?? a.createdAt));
         return { items, nextCursor: undefined };
@@ -312,6 +447,7 @@ export function createMockClient(options: MockClientOptions = {}) {
           },
           events: [],
           queued: [],
+          elicitations: [],
           subscribers: new Set(),
         });
         emit(id, { type: "userMessage", userMessage: { content: message } });
@@ -400,6 +536,46 @@ export function createMockClient(options: MockClientOptions = {}) {
         waiters.contents.get(toolCallId)?.(content);
         waiters.contents.delete(toolCallId);
       },
+      listElicitations: async (id: string, { state, toolCallId }: { state?: string; toolCallId?: string } = {}) => {
+        await net();
+        const items = get(id)
+          .elicitations.map(readElicitation)
+          .filter((item) => (!state || item.state === state) && (!toolCallId || item.toolCallId === toolCallId));
+        return { items, nextCursor: undefined };
+      },
+      retrieveElicitation: async (id: string, { elicitationId }: { elicitationId: string }) => {
+        await net();
+        return readElicitation(findElicitation(id, elicitationId));
+      },
+      respondToElicitation: async (
+        id: string,
+        { elicitationId, action, content }: { elicitationId: string; action: WidgetElicitationResponse["action"]; content?: Record<string, unknown> },
+      ) => {
+        await net();
+        const elicitation = findElicitation(id, elicitationId);
+        if (readElicitation(elicitation).state !== "WIDGET_ELICITATION_STATE_PENDING") {
+          throw new APIError(400, { code: 9, message: "the elicitation is no longer open" });
+        }
+        const accepted = action === "WIDGET_ELICITATION_ACTION_ACCEPT";
+        if (accepted && options.elicitationViolations?.length) {
+          throw new APIError(400, {
+            code: 3,
+            message: "content does not match the requested schema",
+            details: [
+              { "@type": "type.googleapis.com/google.rpc.BadRequest", fieldViolations: options.elicitationViolations },
+            ],
+          });
+        }
+        elicitation.state = "WIDGET_ELICITATION_STATE_RESPONDED";
+        elicitation.response = accepted ? { action, content: content ?? {} } : { action };
+        emitFrom(id, {
+          type: "toolElicitationResponded",
+          toolElicitationResponded: { toolCallId: elicitation.toolCallId, elicitationId, ...elicitation.response },
+        });
+        elicitationWaiters.get(elicitationId)?.();
+        elicitationWaiters.delete(elicitationId);
+        return { ...elicitation };
+      },
     },
   };
 
@@ -408,6 +584,8 @@ export function createMockClient(options: MockClientOptions = {}) {
     /** Story-side controls. */
     mock: {
       emit,
+      /** Close an elicitation the way the server does: no event, only its state. */
+      setElicitationState,
       records,
       conversationIds: () => [...records.keys()],
     },
@@ -422,6 +600,10 @@ export const TOOLS = {
   cancelOrder: { id: "tool_01MOCKCANCELORDER0000000000", name: "CancelOrder" },
   /** A page tool: the embedding page executes it. */
   setTheme: { id: "tool_01MOCKSETTHEME000000000000", externalId: "set-theme", name: "SetTheme" },
+  /** An MCP tool that asks the visitor for input while it runs. */
+  bookTable: { id: "tool_01MOCKBOOKTABLE00000000000", name: "BookTable" },
+  /** An MCP tool that answers its call by starting long-running work. */
+  exportReport: { id: "tool_01MOCKEXPORTREPORT0000000", name: "ExportReport" },
   /** A bare tool with a custom renderer that gathers input from the visitor. */
   pickDate: { id: "tool_01MOCKPICKDATE000000000000", externalId: "pick-date", name: "PickDate" },
   /** A bare, alwaysSetResult display tool: its exposed arguments are the card. */
@@ -553,7 +735,7 @@ export const customToolAgent: MockAgent = async ({ emit, stream, sleep, waitForT
     toolCalled: {
       toolCallId,
       tool: TOOLS.pickDate,
-      // Exposed arguments (the tool set's widget argument exposure overlay).
+      // Exposed arguments (the tool set's widget argument exposure rule).
       arguments: { service: "consultation", duration: "30 min" },
     } as never,
   });
@@ -585,6 +767,170 @@ export const resourceCardAgent: MockAgent = async ({ emit, stream, sleep, newToo
   await stream("That's both of them. Want details on either?");
 };
 
+/** Schemas for the elicitation stories: between them, every control. */
+export const ELICITATION_SCHEMAS = {
+  contact: {
+    type: "object",
+    properties: {
+      name: { type: "string", title: "Name", description: "The name the booking is under.", minLength: 2, maxLength: 60 },
+      email: { type: "string", title: "Email", format: "email", description: "Where the confirmation goes." },
+    },
+    required: ["name", "email"],
+  },
+  booking: {
+    type: "object",
+    properties: {
+      guests: { type: "integer", title: "Guests", minimum: 1, maximum: 12, default: 2 },
+      seating: {
+        type: "string",
+        title: "Seating",
+        enum: ["indoor", "patio", "bar"],
+        enumNames: ["Indoors", "On the patio", "At the bar"],
+        default: "indoor",
+      },
+      highChair: { type: "boolean", title: "High chair needed", default: false },
+    },
+    required: ["guests", "seating"],
+  },
+} satisfies Record<string, Record<string, unknown>>;
+
+/** A tool that asks two questions in one round, then finishes with the answers. */
+export const elicitationAgent: MockAgent = async ({ emit, stream, sleep, elicit, newToolCallId }) => {
+  await stream("I can book that. The booking tool needs a few details from you.");
+  const toolCallId = newToolCallId();
+  emit({ type: "toolCalled", toolCalled: { toolCallId, tool: TOOLS.bookTable } });
+  await sleep(600);
+  const answers = await elicit(toolCallId, TOOLS.bookTable, [
+    { message: "Who is the booking for?", requestedSchema: ELICITATION_SCHEMAS.contact },
+    { message: "What kind of table would you like?", requestedSchema: ELICITATION_SCHEMAS.booking },
+  ]);
+  await sleep(600);
+  emit({ type: "toolResult", toolResult: { toolCallId, tool: TOOLS.bookTable } });
+  await sleep(300);
+  const declined = answers.some((answer) => answer.response?.action !== "WIDGET_ELICITATION_ACTION_ACCEPT");
+  await stream(
+    declined
+      ? "No problem, I haven't booked anything. Tell me if you change your mind."
+      : "Booked. You'll get a confirmation email shortly.",
+  );
+};
+
+/**
+ * Hands the work to two sub-agents whose activity shows on this
+ * conversation. The first needs an approval and then asks a question; the
+ * second runs a tool on its own. Each reports back when it is done.
+ */
+export const subAgentsAgent: MockAgent = async ({ stream, sleep, waitForDecision, newToolCallId, startSubAgent }) => {
+  await stream("I'll have two specialists work on this: one to sort out the refund, one to check the shipment.");
+
+  const refunds = startSubAgent("Refund specialist");
+  const shipping = startSubAgent("Shipping specialist");
+  // The agent does not wait for its sub-agents: it speaks again while the
+  // refund specialist's approval is still open.
+  const aside = sleep(1200).then(() => stream("They're on it. The refund needs your go-ahead below."));
+
+  const track = async () => {
+    const toolCallId = newToolCallId();
+    await sleep(500);
+    shipping.emit({ type: "toolCalled", toolCalled: { toolCallId, tool: TOOLS.lookupOrder } });
+    await sleep(2500);
+    shipping.emit({ type: "toolResult", toolResult: { toolCallId, tool: TOOLS.lookupOrder } });
+    await sleep(400);
+    shipping.update("WIDGET_SUB_AGENT_STATUS_COMPLETED");
+  };
+
+  const refund = async () => {
+    const toolCallId = newToolCallId();
+    refunds.emit({ type: "toolApprovalRequested", toolApprovalRequested: { toolCallId, tool: TOOLS.cancelOrder } });
+    const decision = await waitForDecision(toolCallId);
+    if (decision === "denied") {
+      refunds.emit({ type: "toolDenied", toolDenied: { toolCallId } });
+      await sleep(300);
+      refunds.update("WIDGET_SUB_AGENT_STATUS_COMPLETED");
+      return false;
+    }
+    refunds.emit({ type: "toolApproved", toolApproved: { toolCallId } });
+    await sleep(300);
+    refunds.emit({ type: "toolCalled", toolCalled: { toolCallId, tool: TOOLS.cancelOrder } });
+    await sleep(600);
+    await refunds.elicit(toolCallId, TOOLS.cancelOrder, [
+      { message: "Where should the refund go?", requestedSchema: ELICITATION_SCHEMAS.contact },
+    ]);
+    await sleep(600);
+    refunds.emit({ type: "toolResult", toolResult: { toolCallId, tool: TOOLS.cancelOrder } });
+    await sleep(400);
+    refunds.update("WIDGET_SUB_AGENT_STATUS_COMPLETED");
+    return true;
+  };
+
+  const [refunded] = await Promise.all([refund(), track(), aside]);
+  await sleep(600);
+  await stream(
+    refunded
+      ? "Both are done: the order is cancelled and refunded, and the replacement ships tomorrow."
+      : "The shipment is on its way. I left the order as it is.",
+  );
+};
+
+/** How long the task stories' tool keeps working before it finishes. */
+const TASK_WORK_MS = 45_000;
+
+/**
+ * A tool that answers its call by starting long-running work: the call stays
+ * open, reading as still working with the tool's status message, until the
+ * work completes and the result follows.
+ */
+export const taskAgent: MockAgent = async ({ emit, stream, sleep, newToolCallId }) => {
+  await stream("I'll export that report. It can take a while, so feel free to carry on.");
+  const toolCallId = newToolCallId();
+  const tool = TOOLS.exportReport;
+  emit({ type: "toolCalled", toolCalled: { toolCallId, tool } });
+  await sleep(800);
+  emit({ type: "toolTaskStarted", toolTaskStarted: { toolCallId, statusMessage: "Gathering 12 months of orders", tool } });
+  await sleep(TASK_WORK_MS);
+  emit({ type: "toolTaskFinished", toolTaskFinished: { toolCallId, state: "WIDGET_TOOL_TASK_STATE_COMPLETED", tool } });
+  emit({ type: "toolResult", toolResult: { toolCallId, tool } });
+  await sleep(300);
+  await stream("The report is ready. I've sent it to your inbox.");
+};
+
+/**
+ * Long-running work that asks for input part-way: the form shows in the
+ * thread while the call keeps reading as still working, and the work carries
+ * on once the request is answered or declined.
+ */
+export const taskElicitationAgent: MockAgent = async ({ emit, stream, sleep, elicit, newToolCallId }) => {
+  await stream("I'll export that report. It can take a while, and the export tool may need a detail or two.");
+  const toolCallId = newToolCallId();
+  const tool = TOOLS.exportReport;
+  emit({ type: "toolCalled", toolCalled: { toolCallId, tool } });
+  await sleep(800);
+  emit({ type: "toolTaskStarted", toolTaskStarted: { toolCallId, statusMessage: "Gathering 12 months of orders", tool } });
+  await sleep(1500);
+  const [answer] = await elicit(toolCallId, tool, [
+    {
+      message: "Which format should the report be in?",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          format: { type: "string", title: "Format", enum: ["csv", "xlsx", "pdf"], enumNames: ["CSV", "Excel", "PDF"], default: "csv" },
+          includeRefunds: { type: "boolean", title: "Include refunds", default: true },
+        },
+        required: ["format"],
+      },
+    },
+  ]);
+  const accepted = answer.response?.action === "WIDGET_ELICITATION_ACTION_ACCEPT";
+  await sleep(TASK_WORK_MS);
+  emit({
+    type: "toolTaskFinished",
+    toolTaskFinished: { toolCallId, state: accepted ? "WIDGET_TOOL_TASK_STATE_COMPLETED" : "WIDGET_TOOL_TASK_STATE_CANCELLED", tool },
+  });
+  emit(accepted ? { type: "toolResult", toolResult: { toolCallId, tool } } : { type: "toolError", toolError: { toolCallId, tool } });
+  await sleep(300);
+  await stream(accepted ? "The report is ready. I've sent it to your inbox." : "I've stopped the export. Tell me if you want to try again.");
+};
+
 /** Fails mid-run. */
 export const errorAgent: MockAgent = async ({ emit, stream, sleep, newToolCallId }) => {
   await stream("Let me check on that.");
@@ -601,6 +947,8 @@ export const errorAgent: MockAgent = async ({ emit, stream, sleep, newToolCallId
  *   "cancel"  → approval flow      "look up" / "order" → tool run
  *   "theme"/"dark"/"light" → page tool   "book"/"date" → custom tool component
  *   "card"/"resource" → resource cards    "error"/"fail" → error notice
+ *   "table"/"reserve" → a tool that asks for input (elicitation)
+ *   "export"/"report" → a tool working on a long task
  *   anything else → markdown echo
  */
 export const demoAgent: MockAgent = async (ctx) => {
@@ -608,6 +956,8 @@ export const demoAgent: MockAgent = async (ctx) => {
   if (/cancel/.test(m)) return approvalAgent(ctx);
   if (/error|fail|break/.test(m)) return errorAgent(ctx);
   if (/theme|dark|light|accent/.test(m)) return pageToolAgent(ctx);
+  if (/table|reserve|elicit/.test(m)) return elicitationAgent(ctx);
+  if (/export|report/.test(m)) return taskAgent(ctx);
   if (/book|date|schedule/.test(m)) return customToolAgent(ctx);
   if (/card|resource|agents/.test(m)) return resourceCardAgent(ctx);
   if (/look ?up|order|track|status/.test(m)) return toolAgent(ctx);

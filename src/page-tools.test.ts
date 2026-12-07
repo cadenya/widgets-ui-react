@@ -56,6 +56,17 @@ describe("page tools store components", () => {
   const Other = () => null;
   const ref = { id: "tool_123", name: "Card", externalId: "card" };
 
+  it("resolves server tool renderers by name without resolving execution handlers", () => {
+    const store = createPageToolsStore();
+    store.registerClientTool({ name: "Card" }, noop);
+    store.registerComponent("name:Card", Card);
+    expect(store.resolveComponent({ id: "tool_session1", name: "Card" })).toBe(Card);
+    expect(store.resolveComponent({ id: "tool_session2", name: "Card" })).toBe(Card);
+    expect(store.resolve({ id: "tool_session1", name: "Card" })).toBeUndefined();
+    store.registerComponent("tool_session1", Other);
+    expect(store.resolveComponent({ id: "tool_session1", name: "Card" })).toBe(Other);
+  });
+
   it("resolves components like handlers, external id first", () => {
     const store = createPageToolsStore();
     store.registerComponent("tool_123", Other);

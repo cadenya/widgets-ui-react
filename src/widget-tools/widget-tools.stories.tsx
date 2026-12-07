@@ -120,7 +120,7 @@ export const AskUserTextOnly: Story = {
 /** After the call finishes (for example on reload), the questions stay but are read-only. */
 export const AskUserAnswered: Story = { args: { status: "done" } };
 
-/** Without the widget argument exposure overlay the component has nothing to render. */
+/** Without the widget argument exposure rule the component has nothing to render. */
 export const AskUserWithoutArguments: Story = { args: { args: undefined } };
 
 /** cdy_widget_display_details with every part filled in. */

@@ -121,7 +121,7 @@ export function createPageToolsStore(): PageToolsStore {
       };
     },
     resolveComponent(tool) {
-      return lookupTool((key) => components.get(key), tool);
+      return lookupTool((key) => components.get(key), tool, { matchName: true });
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -169,9 +169,9 @@ export function usePageTool(key: string, handler: PageToolHandler): void {
 }
 
 /**
- * Register a component that renders calls to a tool — keyed like usePageTool
- * (the canonical `tool_…` id or your external id, bare or as
- * `external_id:<value>`). A ConversationsPanel under the same provider uses
+ * Register a component that renders calls to a tool — keyed by the canonical
+ * `tool_…` id, your external id (bare or as `external_id:<value>`), or
+ * `name:<name>` for any tool. A ConversationsPanel under the same provider uses
  * it for matching calls; a component passed in the panel's toolComponents
  * prop for the same tool wins. Unmounting unregisters.
  */

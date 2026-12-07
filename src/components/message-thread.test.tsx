@@ -2,7 +2,8 @@
 import { describe, expect, it } from "vitest";
 import { render } from "@testing-library/react";
 import { MessageThread } from "./message-thread.js";
-import { applyEvent, type TimelineItem, type ToolItem } from "../timeline.js";
+import { applyEvent, applyEvents, type TimelineItem, type ToolItem } from "../timeline.js";
+import { ToolActivity } from "./tool-activity.js";
 import type { WidgetEvent } from "@cadenya/widgets";
 
 function msg(id: string, role: "user" | "assistant", content: string): TimelineItem {
@@ -62,6 +63,76 @@ describe("MessageThread empty messages", () => {
   it("still renders user messages verbatim", () => {
     const { container } = render(<MessageThread timeline={[msg("u1", "user", "  padded  ")]} />);
     expect(container.querySelector(".cdny-bubble-user")?.textContent).toBe("  padded  ");
+  });
+});
+
+describe("MessageThread long-running tool work", () => {
+  const tool = { id: "tool_1", name: "GenerateReport" };
+  const working: WidgetEvent[] = [
+    event({ id: "t1", type: "toolCalled", toolCalled: { toolCallId: "tc1", tool } }),
+    event({ id: "t2", type: "toolTaskStarted", toolTaskStarted: { toolCallId: "tc1", statusMessage: "Crunching the numbers", tool } }),
+  ];
+  const renderTool = (item: ToolItem) => <ToolActivity item={item} />;
+
+  it("marks the inline tool call as working and shows the tool's status message", () => {
+    const { container } = render(<MessageThread timeline={applyEvents([], working)} renderTool={renderTool} />);
+    const row = container.querySelector(".cdny-thread-tool")!;
+    expect(row.classList.contains("cdny-thread-tool-working")).toBe(true);
+    expect(row.textContent).toContain("GenerateReport is still working");
+    expect(row.textContent).toContain("Crunching the numbers");
+  });
+
+  it("shows the result once the work completes", () => {
+    const timeline = applyEvents([], [
+      ...working,
+      event({ id: "t3", type: "toolTaskFinished", toolTaskFinished: { toolCallId: "tc1", state: "WIDGET_TOOL_TASK_STATE_COMPLETED", tool } }),
+      event({ id: "t4", type: "toolResult", toolResult: { toolCallId: "tc1", tool } }),
+    ]);
+    const { container } = render(<MessageThread timeline={timeline} renderTool={renderTool} />);
+    const row = container.querySelector(".cdny-thread-tool")!;
+    expect(row.classList.contains("cdny-thread-tool-working")).toBe(false);
+    expect(row.classList.contains("cdny-thread-tool-done")).toBe(true);
+    expect(row.textContent).toContain("GenerateReport finished");
+    expect(row.textContent).not.toContain("Crunching the numbers");
+  });
+
+  it("does not look like working after the work ends badly with no error event", () => {
+    const timeline = applyEvents([], [
+      ...working,
+      event({ id: "t3", type: "toolTaskFinished", toolTaskFinished: { toolCallId: "tc1", state: "WIDGET_TOOL_TASK_STATE_LOST", tool } }),
+    ]);
+    const { container } = render(<MessageThread timeline={timeline} renderTool={renderTool} />);
+    const row = container.querySelector(".cdny-thread-tool")!;
+    expect(row.classList.contains("cdny-thread-tool-working")).toBe(false);
+    expect(row.textContent).toContain("GenerateReport failed");
+  });
+
+  it("still renders the form of a request for input raised during the work", () => {
+    const timeline = applyEvents([], [
+      ...working,
+      event({
+        id: "t3",
+        type: "toolElicitationRequested",
+        toolElicitationRequested: {
+          toolCallId: "tc1",
+          tool,
+          elicitation: {
+            id: "el1",
+            toolCallId: "tc1",
+            turnSequence: 1,
+            requestKey: "0001",
+            message: "Which quarter should the report cover?",
+            requestedSchema: { type: "object", properties: { quarter: { type: "string", title: "Quarter" } } },
+            state: "WIDGET_ELICITATION_STATE_PENDING",
+            createdAt: "2026-08-14T00:00:00Z",
+          },
+        },
+      }),
+    ]);
+    const { container, getByText, getByRole } = render(<MessageThread timeline={timeline} renderTool={renderTool} />);
+    expect(container.querySelector(".cdny-thread-tool-working")).not.toBeNull();
+    expect(getByText("Which quarter should the report cover?")).toBeTruthy();
+    expect(getByRole("button", { name: "Submit" })).toBeTruthy();
   });
 });
 

@@ -224,6 +224,37 @@
   animation: cdny-fade-in 0.15s ease-out;
 }
 
+/* A call waiting on long-running work: the chip may carry the tool's own
+ * progress message, which wraps rather than stretching the row. */
+
+.cdny-tool-working {
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+}
+
+.cdny-tool-task-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A sub-agent's activity: its status chip, then its tool calls, on a row of
+ * their own. A chip made by a sub-agent names it before the tool. */
+
+.cdny-activity-sub-agent {
+  animation: cdny-fade-in 0.15s ease-out;
+}
+
+.cdny-tool-origin::after {
+  content: "\00b7";
+  margin-left: var(--space-2);
+}
+
+/* Under a sub-agent's own chip the name would only repeat. */
+.cdny-activity-sub-agent .cdny-tool-origin {
+  display: none;
+}
+
 /* Inline tool calls (MessageThread renderTool / toolPlacement="inline"):
  * the default chip sits at the assistant's edge, a custom component gets
  * the full row. */
@@ -236,6 +267,36 @@
 
 .cdny-thread-tool > .cdny-tool {
   display: inline-flex;
+}
+
+/* A tool's request for input: a form in the thread, then its answer. */
+
+.cdny-thread-elicitation {
+  align-self: stretch;
+  max-width: 100%;
+  animation: cdny-fade-in 0.15s ease-out;
+}
+
+.cdny-elicitation {
+  max-width: 36rem;
+}
+
+.cdny-elicitation-message {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cdny-elicitation-answer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.cdny-elicitation-answer dd {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 @keyframes cdny-fade-in {

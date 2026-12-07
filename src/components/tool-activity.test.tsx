@@ -109,6 +109,45 @@ describe("ToolActivity approval controls", () => {
   });
 });
 
+describe("ToolActivity long-running work", () => {
+  it("reads as still working, with the tool's status message", () => {
+    const { container } = render(
+      <ToolActivity item={{ ...item("running"), task: { state: "working", statusMessage: "Exporting 3 of 12 files" } }} />,
+    );
+    expect(screen.getByText(/is still working/)).toBeTruthy();
+    expect(screen.getByText("Exporting 3 of 12 files")).toBeTruthy();
+    expect(container.querySelector(".cdny-tool-working")).not.toBeNull();
+  });
+
+  it("reads as still working without a message when the tool gave none", () => {
+    const { container } = render(<ToolActivity item={{ ...item("running"), task: { state: "working" } }} />);
+    expect(screen.getByText(/is still working/)).toBeTruthy();
+    expect(container.querySelector(".cdny-tool-task-message")).toBeNull();
+  });
+
+  it("reads as finished once the result arrives, and drops the status message", () => {
+    const { container } = render(
+      <ToolActivity item={{ ...item("done"), task: { state: "completed", statusMessage: "Exporting 3 of 12 files" } }} />,
+    );
+    expect(screen.getByText(/finished/)).toBeTruthy();
+    expect(screen.queryByText(/is still working/)).toBeNull();
+    expect(screen.queryByText("Exporting 3 of 12 files")).toBeNull();
+    expect(container.querySelector(".cdny-tool-working")).toBeNull();
+  });
+
+  it("reads as failed when the work ended badly", () => {
+    render(<ToolActivity item={{ ...item("failed"), task: { state: "timedOut", statusMessage: "Exporting 3 of 12 files" } }} />);
+    expect(screen.getByText(/failed/)).toBeTruthy();
+    expect(screen.queryByText(/is still working/)).toBeNull();
+  });
+
+  it("reads as plainly running for a call with no long-running work", () => {
+    render(<ToolActivity item={item("running")} />);
+    expect(screen.getByText(/running/)).toBeTruthy();
+    expect(screen.queryByText(/is still working/)).toBeNull();
+  });
+});
+
 describe("ToolActivity reused across tool calls (no per-call key)", () => {
   it("does not carry one call's pending lock onto the next call", () => {
     const onApprove = vi.fn(() => new Promise<void>(() => {}));
@@ -155,5 +194,20 @@ describe("ToolActivity reused across tool calls (no per-call key)", () => {
 
     rerender(<ToolActivity item={item("approvalRequested", "tcB")} onDeny={onDeny} />);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("ToolActivity for a sub-agent's tool call", () => {
+  const origin = { conversationId: "sub1", agentName: "Researcher", parentConversationId: "c1" };
+
+  it("names the sub-agent before the tool", () => {
+    const { container } = render(<ToolActivity item={{ ...item("running"), origin }} />);
+    expect(container.querySelector(".cdny-tool-origin")?.textContent).toBe("Researcher");
+    expect(container.textContent).toContain("CancelOrder");
+  });
+
+  it("shows no sub-agent for the conversation's own call", () => {
+    const { container } = render(<ToolActivity item={item("running")} />);
+    expect(container.querySelector(".cdny-tool-origin")).toBeNull();
   });
 });

@@ -51,7 +51,7 @@ function answerFor(question: AskUserQuestion, draft: Draft): string | string[] |
  * each answered with radio buttons, checkboxes or a text field, sent together
  * as `{"answers": {"<question id>": <answer>}}`. The agent waits for it.
  *
- * Needs the tool set's widget argument exposure overlay (the template turns it
+ * Needs the tool set's widget argument exposure rule (the template turns it
  * on); without arguments there is nothing to ask, and it says so.
  */
 export function AskUser({ toolCall, status, args, submit }: ToolRenderProps) {
