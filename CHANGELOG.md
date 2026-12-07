@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/cadenya/widgets-ui-react/compare/v0.5.0...v0.6.0) (2026-12-07)
+
+
+### Features
+
+* elicitation forms, long-running tool tasks and sub-agent activity ([8525bbc](https://github.com/cadenya/widgets-ui-react/commit/8525bbc47d3c2228bde954dfa8d60c817caaeee2))
+
 ## [0.5.0](https://github.com/cadenya/widgets-ui-react/compare/v0.4.0...v0.5.0) (2026-10-28)
 
 
